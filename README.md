@@ -35,15 +35,15 @@ cargo build --release
 ## CLI Usage
 
 ```powershell
-# Run the snapping daemon (keyboard + 9-zone mouse snapping)
+# Run the snapping daemon (keyboard + 9-zone mouse snapping; also default when launched with no arguments)
 wws run
 
-# Run with structured debug telemetry, safe animation, or full native snap disable
+# Run with structured debug telemetry, safe animation, or optional SPI_SETWINARRANGING opt-out
 wws run --debug-log C:\temp\wws.jsonl
 wws run --debug-stderr
 wws run --no-animate
 wws run --safe-animation
-wws run --full-disable-snap   # also disables SPI_SETWINARRANGING & enables custom drag-from-maximize
+wws run --keep-win-arranging  # keep Windows SPI_SETWINARRANGING enabled (disabled by default)
 wws run --no-mouse-snap
 
 # Register / remove logon scheduled task (use --elevated to snap Admin windows like Task Manager)

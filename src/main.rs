@@ -1,7 +1,7 @@
 //! `wws`: Windows Window Snapping CLI and runtime event loop.
 //!
 //! Commands:
-//! - `wws run [--debug-log <path>] [--debug-stderr] [--no-animate] [--safe-animation] [--full-disable-snap] [--no-mouse-snap]`
+//! - `wws run [--debug-log <path>] [--debug-stderr] [--no-animate] [--safe-animation] [--keep-win-arranging] [--full-disable-snap] [--no-mouse-snap]`
 //! - `wws install [--elevated]`
 //! - `wws uninstall`
 //! - `wws restore-settings`
@@ -39,7 +39,7 @@ use windows_window_snapping::win32::{
     is_logon_task_installed, is_maximized, is_resizable, is_snappable, is_valid_window,
     monitor_index_for_window, place_window, read_current_snap_settings, restore_saved_settings,
     uninstall_logon_task, visible_rect, window_class_name, KeyboardHook, SettingsGuard,
-    SnapCommand,
+    SnapCommand, DEFAULT_FULL_DISABLE_SNAP,
 };
 
 /// Maximum queued arrow presses folded into one keyboard snap transition.
@@ -60,7 +60,7 @@ enum Command {
     Version,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct RunOptions {
     debug_log: Option<PathBuf>,
     debug_stderr: bool,
@@ -68,6 +68,19 @@ struct RunOptions {
     safe_animation: bool,
     full_disable_snap: bool,
     no_mouse_snap: bool,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            debug_log: None,
+            debug_stderr: false,
+            no_animate: false,
+            safe_animation: false,
+            full_disable_snap: DEFAULT_FULL_DISABLE_SNAP,
+            no_mouse_snap: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -185,6 +198,7 @@ fn parse_run_flags(args: &[String]) -> Result<RunOptions, String> {
             "--no-animate" => opts.no_animate = true,
             "--safe-animation" => opts.safe_animation = true,
             "--full-disable-snap" => opts.full_disable_snap = true,
+            "--keep-win-arranging" => opts.full_disable_snap = false,
             "--no-mouse-snap" => opts.no_mouse_snap = true,
             other => return Err(format!("unknown flag for `run`: {other}")),
         }
@@ -210,12 +224,13 @@ COMMANDS:
     help                 Show this help message
 
 RUN OPTIONS:
-    --debug-log <PATH>   Append structured TRACE/FRAME JSONL telemetry to PATH
-    --debug-stderr       Write structured TRACE/FRAME JSONL telemetry to stderr
-    --no-animate         Disable custom snap reveal animations
-    --safe-animation     Force Tier-2 zero-mutation snapshot animation
-    --full-disable-snap  Also disable SPI_SETWINARRANGING (and enable custom drag-from-maximize)
-    --no-mouse-snap      Disable custom 9-zone mouse snapping controller",
+    --debug-log <PATH>     Append structured TRACE/FRAME JSONL telemetry to PATH
+    --debug-stderr         Write structured TRACE/FRAME JSONL telemetry to stderr
+    --no-animate           Disable custom snap reveal animations
+    --safe-animation       Force Tier-2 zero-mutation snapshot animation
+    --keep-win-arranging   Keep Windows SPI_SETWINARRANGING enabled (disables full-snap override)
+    --full-disable-snap    Disable SPI_SETWINARRANGING (default; kept as alias)
+    --no-mouse-snap        Disable custom 9-zone mouse snapping controller",
         version = env!("CARGO_PKG_VERSION")
     );
 }
@@ -870,7 +885,20 @@ mod tests {
     fn cli_parses_all_subcommands_and_flags() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
 
-        assert!(matches!(parse_args(&s(&[])), Ok(Command::Run(_))));
+        match parse_args(&s(&[])) {
+            Ok(Command::Run(opts)) => {
+                assert!(opts.full_disable_snap);
+                assert!(!opts.no_animate);
+                assert!(!opts.no_mouse_snap);
+            }
+            other => panic!("unexpected default parse result: {other:?}"),
+        }
+        match parse_args(&s(&["run", "--keep-win-arranging"])) {
+            Ok(Command::Run(opts)) => {
+                assert!(!opts.full_disable_snap);
+            }
+            other => panic!("unexpected --keep-win-arranging result: {other:?}"),
+        }
         assert!(matches!(parse_args(&s(&["status"])), Ok(Command::Status)));
         assert!(matches!(
             parse_args(&s(&["uninstall"])),
