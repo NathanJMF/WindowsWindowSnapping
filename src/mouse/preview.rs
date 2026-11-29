@@ -14,14 +14,14 @@ use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetColorizationColor};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
     AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
@@ -31,12 +31,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindowVisible,
-    KillTimer, PeekMessageW, PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowPos,
-    ShowWindow, TranslateMessage, UnregisterClassW, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
-    HTTRANSPARENT, HWND_TOP, MA_NOACTIVATE, MSG, PM_NOREMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_MOUSEACTIVATE,
-    WM_NCHITTEST, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    PeekMessageW, PostThreadMessageW, RegisterClassExW, SetWindowPos, ShowWindow, TranslateMessage,
+    UnregisterClassW, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, HWND_TOP,
+    MA_NOACTIVATE, MSG, PM_NOREMOVE, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_MOUSEACTIVATE, WM_NCHITTEST,
+    WM_QUIT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP,
 };
 
 use crate::core::geometry::{ease_out_cubic, interpolate_rect, Rect};
@@ -46,10 +46,10 @@ use crate::win32::window::is_valid_window;
 
 /// Custom thread message waking the preview thread to drain commands.
 const WM_PREVIEW_WAKE: u32 = WM_APP + 0x41;
-/// Win32 timer ID for smooth rect/opacity animation frames (~100 Hz while animating).
-const ANIM_TIMER_ID: usize = 1;
-/// Timer period in milliseconds while a transition is in progress.
-const ANIM_TICK_MS: u32 = 10;
+/// Threshold below which a `DwmFlush()` return is treated as non-blocking (headless/RDP).
+const VSYNC_FAST_THRESHOLD_US: u64 = 200;
+/// Consecutive near-zero `DwmFlush()` returns before falling back to a short sleep.
+const VSYNC_FAST_STREAK_LIMIT: u8 = 2;
 
 /// Visual styling and transition timings for the snap preview overlay.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -220,9 +220,22 @@ pub fn render_rounded_rect_bgra(
     height: u32,
     params: &PreviewRenderParams,
 ) {
+    render_rounded_rect_bgra_strided(buf, width, width, height, params);
+}
+
+/// Strided variant writing a `width × height` anti-aliased rounded rectangle into
+/// the top-left corner of a larger reusable `stride`-pixel-wide DIB buffer.
+pub fn render_rounded_rect_bgra_strided(
+    buf: &mut [u32],
+    stride: u32,
+    width: u32,
+    height: u32,
+    params: &PreviewRenderParams,
+) {
+    let s = stride as usize;
     let w = width as usize;
     let h = height as usize;
-    if w == 0 || h == 0 || buf.len() < w * h {
+    if w == 0 || h == 0 || s < w || buf.len() < (h - 1) * s + w {
         return;
     }
 
@@ -278,7 +291,7 @@ pub fn render_rounded_rect_bgra(
     };
 
     for y in 0..h {
-        let row = &mut buf[y * w..(y + 1) * w];
+        let row = &mut buf[y * s..y * s + w];
         if y < top_band || y >= bottom_start || left_band >= right_start {
             for (x, px) in row.iter_mut().enumerate() {
                 *px = eval_pixel(x, y);
@@ -715,8 +728,10 @@ struct OverlayRuntime {
     surface: Option<LayeredSurface>,
     rendered_dims: (u32, u32, u32), // (width, height, dpi)
     window_shown: bool,
-    timer_running: bool,
+    z_order_dirty: bool,
+    animating: bool,
     last_tick: Instant,
+    fast_flush_streak: u8,
 }
 
 impl OverlayRuntime {
@@ -732,32 +747,38 @@ impl OverlayRuntime {
             surface: None,
             rendered_dims: (0, 0, 0),
             window_shown: false,
-            timer_running: false,
+            z_order_dirty: true,
+            animating: false,
             last_tick: Instant::now(),
+            fast_flush_streak: 0,
         }
     }
 
-    fn start_timer(&mut self) {
-        if !self.timer_running {
-            unsafe {
-                let _ = SetTimer(self.hwnd, ANIM_TIMER_ID, ANIM_TICK_MS, None);
-            }
-            self.timer_running = true;
-            self.last_tick = Instant::now();
-        }
+    #[inline]
+    fn is_animating(&self) -> bool {
+        self.animating
     }
 
-    fn stop_timer(&mut self) {
-        if self.timer_running {
-            unsafe {
-                let _ = KillTimer(self.hwnd, ANIM_TIMER_ID);
+    fn wait_vsync(&mut self) {
+        let t = Instant::now();
+        let ok = unsafe { DwmFlush().is_ok() };
+        let elapsed_us = t.elapsed().as_micros() as u64;
+        if !ok {
+            self.fast_flush_streak = 0;
+            thread::sleep(Duration::from_millis(4));
+        } else if elapsed_us < VSYNC_FAST_THRESHOLD_US {
+            self.fast_flush_streak = self.fast_flush_streak.saturating_add(1);
+            if self.fast_flush_streak >= VSYNC_FAST_STREAK_LIMIT {
+                thread::sleep(Duration::from_millis(4));
             }
-            self.timer_running = false;
+        } else {
+            self.fast_flush_streak = 0;
         }
     }
 
     fn hide_window(&mut self) {
-        self.stop_timer();
+        self.animating = false;
+        self.z_order_dirty = true;
         if self.window_shown {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -773,7 +794,11 @@ impl OverlayRuntime {
                 dragged_hwnd,
                 dpi,
             } => {
-                self.dragged_hwnd = HWND(dragged_hwnd as *mut c_void);
+                let new_dragged = HWND(dragged_hwnd as *mut c_void);
+                if self.dragged_hwnd != new_dragged || !self.window_shown {
+                    self.dragged_hwnd = new_dragged;
+                    self.z_order_dirty = true;
+                }
                 // Refresh system accent color when waking from hidden so theme
                 // changes take effect automatically.
                 if !self.animator.is_visible() && self.style.accent_rgb.is_none() {
@@ -782,9 +807,6 @@ impl OverlayRuntime {
                 self.animator.set_target(target_rect, dpi, &self.style);
                 self.last_tick = Instant::now();
                 self.tick_and_present(0.0);
-                if self.animator.is_visible() {
-                    self.start_timer();
-                }
                 true
             }
             PreviewCommand::FadeOut => {
@@ -792,9 +814,6 @@ impl OverlayRuntime {
                     self.animator.begin_fade_out(&self.style);
                     self.last_tick = Instant::now();
                     self.tick_and_present(0.0);
-                    if self.animator.is_visible() {
-                        self.start_timer();
-                    }
                 }
                 true
             }
@@ -818,7 +837,7 @@ impl OverlayRuntime {
         }
     }
 
-    fn on_timer(&mut self) {
+    fn step_vsync_frame(&mut self) {
         let now = Instant::now();
         let dt_ms = now.duration_since(self.last_tick).as_secs_f64() * 1000.0;
         self.last_tick = now;
@@ -836,18 +855,29 @@ impl OverlayRuntime {
         let h = frame.rect.height.max(1) as u32;
         let dpi = self.animator.dpi();
 
-        // Re-allocate and rasterize only when dimensions or DPI changed.
-        if self.rendered_dims != (w, h, dpi) || self.surface.is_none() {
+        // Grow-only reusable DIB allocation: allocate only if current capacity is
+        // too small (never reallocate/destroy GDI bitmaps on every morph frame!).
+        let dims_changed = self.rendered_dims != (w, h, dpi) || self.surface.is_none();
+        if dims_changed {
             let needs_alloc = self
                 .surface
                 .as_ref()
-                .is_none_or(|s| s.width != w || s.height != h);
+                .is_none_or(|s| s.width < w || s.height < h);
             if needs_alloc {
-                self.surface = LayeredSurface::new(w, h);
+                let target_w = self.animator.target_rect.width.max(1) as u32;
+                let target_h = self.animator.target_rect.height.max(1) as u32;
+                let prev_w = self.surface.as_ref().map_or(0, |s| s.width);
+                let prev_h = self.surface.as_ref().map_or(0, |s| s.height);
+                // Pre-size to cover the full target rect (and previous capacity) so
+                // expanding/morphing frames need zero further DIB allocations.
+                let cap_w = w.max(target_w).max(prev_w);
+                let cap_h = h.max(target_h).max(prev_h);
+                self.surface = LayeredSurface::new(cap_w, cap_h);
             }
             if let Some(surface) = self.surface.as_mut() {
+                let stride = surface.width;
                 let params = PreviewRenderParams::from_style(&self.style, self.accent, dpi);
-                render_rounded_rect_bgra(surface.pixels_mut(), w, h, &params);
+                render_rounded_rect_bgra_strided(surface.pixels_mut(), stride, w, h, &params);
                 self.rendered_dims = (w, h, dpi);
             }
         }
@@ -874,22 +904,37 @@ impl OverlayRuntime {
         let src = POINT { x: 0, y: 0 };
 
         let was_shown = self.window_shown;
+        // Fast path: when pixels didn't change and the layered surface is already
+        // live, omit hdcSrc so DWM updates position/opacity directly in <0.1 ms.
+        let src_hdc = if dims_changed || !was_shown {
+            surface.hdc
+        } else {
+            HDC::default()
+        };
         let ulw_res = unsafe {
             UpdateLayeredWindow(
                 self.hwnd,
                 HDC::default(),
                 Some(&dst),
                 Some(&sz),
-                surface.hdc,
-                Some(&src),
+                src_hdc,
+                if src_hdc.0.is_null() { None } else { Some(&src) },
                 windows::Win32::Foundation::COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
             )
         };
 
-        // Place immediately beneath the dragged window without activating or stealing focus.
-        let swp_ok = self.position_below_dragged();
+        // Re-assert Z-order immediately beneath the dragged window only when newly
+        // shown or when the dragged HWND changed (avoiding redundant SetWindowPos
+        // calls on every vblank frame).
+        let swp_ok = if !self.window_shown || self.z_order_dirty {
+            let ok = self.position_below_dragged();
+            self.z_order_dirty = false;
+            ok
+        } else {
+            true
+        };
 
         if self.tracer.is_enabled() && (!was_shown || ulw_res.is_err() || !swp_ok) {
             let visible_now = unsafe { IsWindowVisible(self.hwnd).as_bool() };
@@ -909,9 +954,7 @@ impl OverlayRuntime {
             );
         }
 
-        if frame.settled {
-            self.stop_timer();
-        }
+        self.animating = self.animator.is_visible() && !frame.settled;
     }
 
     fn position_below_dragged(&mut self) -> bool {
@@ -1012,34 +1055,72 @@ fn run_preview_thread(
 
     let mut runtime = OverlayRuntime::new(hwnd, style, tracer);
     let mut msg = MSG::default();
-    loop {
-        let ret = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
-        if ret.0 <= 0 {
-            break;
-        }
-
-        if msg.message == WM_PREVIEW_WAKE {
-            let mut keep_running = true;
-            while let Ok(cmd) = rx.try_recv() {
-                if !runtime.handle_command(cmd) {
+    let mut keep_running = true;
+    while keep_running {
+        if runtime.is_animating() {
+            // Drain all pending commands/messages before waiting on the next vblank
+            // so zone switches and hide commands take effect with zero lag.
+            while unsafe { PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() } {
+                if msg.message == WM_QUIT {
                     keep_running = false;
                     break;
+                }
+                if msg.message == WM_PREVIEW_WAKE {
+                    while let Ok(cmd) = rx.try_recv() {
+                        if !runtime.handle_command(cmd) {
+                            keep_running = false;
+                            break;
+                        }
+                    }
+                    if !keep_running {
+                        break;
+                    }
+                    continue;
+                }
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
             }
             if !keep_running {
                 break;
             }
-            continue;
-        }
-
-        if msg.message == WM_TIMER && msg.wParam.0 == ANIM_TIMER_ID {
-            runtime.on_timer();
-            continue;
-        }
-
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if runtime.is_animating() {
+                runtime.wait_vsync();
+                // Re-drain any hide/switch command that arrived during DwmFlush
+                // so a release/drop never renders one stale frame.
+                while let Ok(cmd) = rx.try_recv() {
+                    if !runtime.handle_command(cmd) {
+                        keep_running = false;
+                        break;
+                    }
+                }
+                if !keep_running {
+                    break;
+                }
+                if runtime.is_animating() {
+                    runtime.step_vsync_frame();
+                }
+            }
+        } else {
+            // Idle / settled: block cleanly with 0% CPU until the next command.
+            let ret = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
+            if ret.0 <= 0 {
+                break;
+            }
+            if msg.message == WM_PREVIEW_WAKE {
+                while let Ok(cmd) = rx.try_recv() {
+                    if !runtime.handle_command(cmd) {
+                        keep_running = false;
+                        break;
+                    }
+                }
+                continue;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
 
@@ -1108,6 +1189,34 @@ mod tests {
             let b = px & 0xFF;
             assert!(r <= a && g <= a && b <= a, "invalid premul pixel {px:#010x}");
         }
+    }
+
+    #[test]
+    fn strided_rounded_rect_writes_only_subrect_into_reusable_buffer() {
+        let stride = 200u32;
+        let cap_h = 150u32;
+        let sentinel = 0xDEADBEEFu32;
+        let mut buf = vec![sentinel; (stride * cap_h) as usize];
+        let params = PreviewRenderParams {
+            fill_rgba: (128, 183, 226, 96),
+            border_rgba: (0, 120, 215, 240),
+            inner_rim_rgba: (191, 221, 245, 240),
+            corner_radius: 10.0,
+            border_width: 2.5,
+        };
+        let w = 100u32;
+        let h = 80u32;
+        render_rounded_rect_bgra_strided(&mut buf, stride, w, h, &params);
+
+        // Top-left corner inside subrect is transparent, center is solid fill.
+        assert_eq!(buf[0], 0);
+        assert_eq!(
+            buf[(40 * stride + 50) as usize],
+            premultiply_bgra(128, 183, 226, 96)
+        );
+        // Columns beyond `w` and rows beyond `h` stay untouched.
+        assert_eq!(buf[(40 * stride + 100) as usize], sentinel);
+        assert_eq!(buf[(80 * stride + 50) as usize], sentinel);
     }
 
     #[test]

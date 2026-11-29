@@ -28,10 +28,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, CHILDID_SELF,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_MOVESIZEEND,
     EVENT_SYSTEM_MOVESIZESTART, GA_ROOT, HHOOK, HTCAPTION, MSG, MSLLHOOKSTRUCT, OBJID_WINDOW,
-    PM_NOREMOVE, SMTO_ABORTIFHUNG, SMTO_NORMAL, SM_CXDRAG, SM_CYDRAG, SW_RESTORE, SW_SHOWNORMAL,
-    WH_MOUSE_LL, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_CANCELMODE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_QUIT, WM_TIMER,
+    PM_NOREMOVE, SC_MOVE, SMTO_ABORTIFHUNG, SMTO_NORMAL, SM_CXDRAG, SM_CYDRAG, SW_RESTORE,
+    SW_SHOWNORMAL, WH_MOUSE_LL, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_APP, WM_CANCELMODE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_QUIT,
+    WM_SYSCOMMAND, WM_TIMER,
 };
 
 use crate::core::geometry::{same_size, Rect, Size, DEFAULT_TOLERANCE};
@@ -520,6 +520,129 @@ fn nchittest_safe(hwnd: HWND, x: i32, y: i32) -> Option<isize> {
         None
     } else {
         Some(result as isize)
+    }
+}
+
+/// Generates local-X probe positions inside `[margin .. width - margin]` ordered
+/// outward from `start_x` so caption-landing searches shift the window by the
+/// smallest horizontal delta needed to clear browser tabs or caption buttons.
+pub(crate) fn candidate_caption_probe_offsets(
+    width: i32,
+    start_x: i32,
+    margin: i32,
+    step: i32,
+) -> Vec<i32> {
+    if width <= 0 {
+        return Vec::new();
+    }
+    let min_x = margin.clamp(0, (width - 1).max(0));
+    let max_x = (width - 1 - margin).clamp(min_x, (width - 1).max(0));
+    let step = step.max(1);
+    let center = start_x.clamp(min_x, max_x);
+
+    let mut out = Vec::with_capacity(24);
+    let mut k = 1i32;
+    loop {
+        let right = center.saturating_add(k.saturating_mul(step));
+        let left = center.saturating_sub(k.saturating_mul(step));
+        let in_r = right <= max_x;
+        let in_l = left >= min_x;
+        if !in_r && !in_l {
+            break;
+        }
+        // Prefer scanning rightward first (where browser empty titlebar space sits
+        // to the right of tabs), then leftward (e.g. if cursor landed on - [] X).
+        if in_r {
+            out.push(right);
+        }
+        if in_l {
+            out.push(left);
+        }
+        k += 1;
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    out
+}
+
+/// After shrinking a snapped/maximized window back to its restored floating rect,
+/// verify that `cursor` still lands on `HTCAPTION` (empty draggable titlebar).
+///
+/// In tabbed browsers (Chrome, Edge, Brave, Firefox) and Win11 tabbed apps,
+/// proportional shrinking can place a tab (`HTCLIENT`) or caption button directly
+/// under the cursor. When that happens, scan across the restored titlebar for the
+/// nearest genuine `HTCAPTION` spot and shift the window so the cursor lands on
+/// empty titlebar space instead of tearing off a tab.
+fn adjust_restored_rect_for_caption(
+    hwnd: HWND,
+    actual: Rect,
+    cursor: (i32, i32),
+    dpi: u32,
+) -> Rect {
+    if actual.width <= 0 || actual.height <= 0 {
+        return actual;
+    }
+    if nchittest_safe(hwnd, cursor.0, cursor.1) == Some(HTCAPTION as isize) {
+        return actual;
+    }
+
+    let scale = |px: i32| (((px as i64 * dpi.max(96) as i64) + 48) / 96) as i32;
+    let margin = scale(16).min((actual.width / 4).max(1));
+    let step = (actual.width / 16).clamp(scale(24).max(12), scale(48).max(24));
+    let start_local_x = cursor.0 - actual.x;
+    let probes = candidate_caption_probe_offsets(actual.width, start_local_x, margin, step);
+
+    // 1. First search horizontally at the current cursor row (zero vertical shift).
+    let min_y = scale(8).max(2);
+    let max_y = (actual.height / 4).max(min_y);
+    let row_y = cursor.1.clamp(actual.y + min_y, actual.y + max_y);
+    for &lx in &probes {
+        let px = actual.x + lx;
+        if nchittest_safe(hwnd, px, row_y) == Some(HTCAPTION as isize) {
+            let shifted = Rect {
+                x: actual.x + (cursor.0 - px),
+                y: actual.y + (cursor.1 - row_y),
+                width: actual.width,
+                height: actual.height,
+            };
+            return set_window_visible_rect(hwnd, shifted).unwrap_or(shifted);
+        }
+    }
+
+    // 2. Fallback when the tab bar is completely full of tabs: probe the thin
+    //    caption strip along the top edge of a restored browser window (~6 logical px).
+    let top_strip_y = actual.y + scale(6).max(2);
+    if (top_strip_y - row_y).abs() >= 2 {
+        let cx = actual.x + start_local_x.clamp(margin, (actual.width - 1 - margin).max(margin));
+        for px in std::iter::once(cx).chain(probes.iter().map(|&lx| actual.x + lx)) {
+            if nchittest_safe(hwnd, px, top_strip_y) == Some(HTCAPTION as isize) {
+                let shifted = Rect {
+                    x: actual.x + (cursor.0 - px),
+                    y: actual.y + (cursor.1 - top_strip_y),
+                    width: actual.width,
+                    height: actual.height,
+                };
+                return set_window_visible_rect(hwnd, shifted).unwrap_or(shifted);
+            }
+        }
+    }
+
+    actual
+}
+
+/// Start Windows' native mouse caption move loop (`WM_SYSCOMMAND` with
+/// `SC_MOVE | HTCAPTION`) directly, bypassing custom `WM_NCLBUTTONDOWN` tab-strip
+/// handlers in Chromium/Electron/browsers.
+fn post_native_caption_move(hwnd: HWND, cursor: (i32, i32)) {
+    let sc_move_caption = (SC_MOVE | HTCAPTION) as usize;
+    unsafe {
+        let _ = PostMessageW(
+            hwnd,
+            WM_SYSCOMMAND,
+            WPARAM(sc_move_caption),
+            pack_lparam(cursor.0, cursor.1),
+        );
     }
 }
 
@@ -1086,24 +1209,25 @@ impl TrackerRuntime {
             }
         }
 
-        // 2. Apply the restored untiled rect proportionally anchored under the cursor.
-        let actual = set_window_visible_rect(hwnd, restored).unwrap_or(restored);
+        // 2. Apply the restored untiled rect proportionally anchored under the cursor,
+        //    then ensure the cursor lands on genuine `HTCAPTION` (not a browser tab).
+        let live_cursor = cursor_pos().unwrap_or(cursor);
+        let mut actual = set_window_visible_rect(hwnd, restored).unwrap_or(restored);
+        if is_caption {
+            let dpi = dpi_for_window(hwnd);
+            actual = adjust_restored_rect_for_caption(hwnd, actual, live_cursor, dpi);
+        }
         if let Some(raw_after) = raw_rect(hwnd) {
             if let Some(active) = self.active.as_mut() {
                 active.classifier.expect_size(raw_after.size());
             }
         }
 
-        if is_caption {
-            // 3. Restart the OS caption drag loop so it tracks the restored dimensions.
-            unsafe {
-                let _ = PostMessageW(
-                    hwnd,
-                    WM_NCLBUTTONDOWN,
-                    WPARAM(HTCAPTION as usize),
-                    pack_lparam(cursor.0, cursor.1),
-                );
-            }
+        if is_caption && is_key_down(VK_LBUTTON.0) {
+            // 3. Restart the OS move loop directly via WM_SYSCOMMAND(SC_MOVE | HTCAPTION)
+            //    so tabbed browsers never intercept WM_NCLBUTTONDOWN as a tab-detach drag.
+            let post_cursor = cursor_pos().unwrap_or(live_cursor);
+            post_native_caption_move(hwnd, post_cursor);
         }
 
         let _ = self.tx.send(DragEvent::Untiled {
@@ -1337,7 +1461,9 @@ impl TrackerRuntime {
             let _ = set_window_visible_rect(cand.hwnd, restored);
         }
 
+        let live_cursor = cursor_pos().unwrap_or((x, y));
         let actual = visible_rect(cand.hwnd).unwrap_or(restored);
+        let actual = adjust_restored_rect_for_caption(cand.hwnd, actual, live_cursor, cand.dpi);
         self.pending_handoff = Some(PendingHandoff {
             hwnd: cand.hwnd,
             untiled_rect,
@@ -1349,15 +1475,12 @@ impl TrackerRuntime {
             restored_rect: actual,
         });
 
-        // Hand off smoothly to Windows' native caption drag loop so MOVESIZESTART
-        // fires and standard zone snapping works immediately during the same drag.
-        unsafe {
-            let _ = PostMessageW(
-                cand.hwnd,
-                WM_NCLBUTTONDOWN,
-                WPARAM(HTCAPTION as usize),
-                pack_lparam(x, y),
-            );
+        // Hand off smoothly to Windows' native caption move loop via
+        // WM_SYSCOMMAND(SC_MOVE | HTCAPTION) so tabbed browsers move the whole
+        // window rather than detaching a tab under the cursor.
+        if is_key_down(VK_LBUTTON.0) {
+            let post_cursor = cursor_pos().unwrap_or(live_cursor);
+            post_native_caption_move(cand.hwnd, post_cursor);
         }
     }
 
@@ -1500,6 +1623,24 @@ fn resolve_release_hit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_caption_probe_offsets_search_outward_within_bounds() {
+        let probes = candidate_caption_probe_offsets(1150, 575, 16, 40);
+        assert!(!probes.is_empty());
+        // First pair expands symmetrically outward from 575, preferring right first.
+        assert_eq!(probes[0], 615);
+        assert_eq!(probes[1], 535);
+        assert_eq!(probes[2], 655);
+        assert_eq!(probes[3], 495);
+        assert!(probes.iter().all(|&x| (16..=(1150 - 17)).contains(&x)));
+
+        // Near right edge (e.g. cursor landed on - [] X buttons): scans leftward cleanly.
+        let right_probes = candidate_caption_probe_offsets(1000, 970, 16, 40);
+        assert!(!right_probes.is_empty());
+        assert!(right_probes[0] < 970);
+        assert!(right_probes.iter().all(|&x| (16..=(1000 - 17)).contains(&x)));
+    }
 
     #[test]
     fn classifier_detects_pure_move_even_with_small_jitter() {
