@@ -426,18 +426,18 @@ fn mouse_zones_shared_edge_dwell_prevents_accidental_snap() {
     ];
     let cfg = ZoneConfig::default();
 
-    // Near shared right edge of monitor 0 -> generous shared_edge_margin_px (28px)
-    assert_eq!(hit_test_zone(&monitors, 1890, 500, &cfg), None); // 29px away: outside shared margin
-    let shared_hit = hit_test_zone(&monitors, 1895, 500, &cfg).unwrap(); // 24px away: inside shared margin
+    // Near shared right edge of monitor 0 -> generous shared_edge_margin_px (56px)
+    assert_eq!(hit_test_zone(&monitors, 1860, 500, &cfg), None); // 59px away: outside shared margin
+    let shared_hit = hit_test_zone(&monitors, 1870, 500, &cfg).unwrap(); // 49px away: inside shared margin
     assert_eq!(shared_hit.monitor_idx, 0);
     assert_eq!(shared_hit.zone, SnapZone::Right);
     assert!(shared_hit.is_shared_edge);
 
-    // Dwell tracker suppresses activation until shared_edge_dwell_ms (130ms) passes
+    // Dwell tracker suppresses activation until shared_edge_dwell_ms (120ms) passes
     let mut dwell = ZoneDwellTracker::new();
     assert_eq!(dwell.update(Some(shared_hit), 1000, &cfg), None);
     assert_eq!(dwell.update(Some(shared_hit), 1100, &cfg), None);
-    assert_eq!(dwell.update(Some(shared_hit), 1130, &cfg), Some(shared_hit));
+    assert_eq!(dwell.update(Some(shared_hit), 1120, &cfg), Some(shared_hit));
 
     // Outer edge on monitor 0 activates immediately without dwell
     let outer_hit = hit_test_zone(&monitors, 4, 500, &cfg).unwrap();
