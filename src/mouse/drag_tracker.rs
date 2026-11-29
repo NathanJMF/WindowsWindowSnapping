@@ -61,11 +61,14 @@ const REANCHOR_WINDOW_MS: u64 = 250;
 /// `untiled_rect` to the immediately following `MOVESIZESTART`.
 const MAX_DRAG_HANDOFF_MS: u64 = 600;
 
-/// Custom thread messages posted from the lightweight `WH_MOUSE_LL` callback
-/// to the drag-tracker message loop (keeping the LL hook callback < 1 ms).
+/// Custom thread messages posted from the lightweight `WH_MOUSE_LL` and
+/// `SetWinEventHook` callbacks to the drag-tracker message loop.
 const WM_DRAG_MOUSE_DOWN: u32 = WM_APP + 0x51;
 const WM_DRAG_MOUSE_MOVE: u32 = WM_APP + 0x52;
 const WM_DRAG_MOUSE_UP: u32 = WM_APP + 0x53;
+/// Wakes `GetMessageW` when `win_event_proc` (invoked *inside* `GetMessageW`
+/// for `WINEVENT_OUTOFCONTEXT` hooks) enqueues events into `RAW_WIN_EVENTS`.
+const WM_WINEVENT_WAKE: u32 = WM_APP + 0x54;
 
 /// Fast-path atomic flag so `WH_MOUSE_LL` returns in ~10 ns on normal mouse moves.
 static WATCHING_MAX_DRAG: AtomicBool = AtomicBool::new(false);
@@ -344,9 +347,21 @@ unsafe extern "system" fn win_event_proc(
     if hwnd.0.is_null() || id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 {
         return;
     }
-    RAW_WIN_EVENTS.with(|queue| {
-        queue.borrow_mut().push_back(RawWinEvent { event, hwnd });
+    let was_empty = RAW_WIN_EVENTS.with(|queue| {
+        let mut q = queue.borrow_mut();
+        let empty = q.is_empty();
+        q.push_back(RawWinEvent { event, hwnd });
+        empty
     });
+    // `WINEVENT_OUTOFCONTEXT` callbacks are dispatched *inside* `GetMessageW`
+    // without causing `GetMessageW` to return; post a coalesced wake message
+    // whenever the queue transitions from empty -> non-empty.
+    if was_empty {
+        let tid = MOUSE_HOOK_TARGET_TID.with(|t| *t.borrow());
+        if tid != 0 {
+            let _ = PostThreadMessageW(tid, WM_WINEVENT_WAKE, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 #[inline]
@@ -1255,6 +1270,7 @@ fn run_tracker_thread(
         }
 
         match msg.message {
+            WM_WINEVENT_WAKE => {}
             WM_TIMER if msg.wParam.0 == runtime.poll_timer_id && runtime.poll_timer_id != 0 => {
                 runtime.on_poll_tick();
             }
