@@ -37,7 +37,8 @@ use windows_window_snapping::win32::{
     default_backup_path, enable_per_monitor_dpi_v2, enumerate_monitors, foreground_window,
     has_saved_backup, install_logon_task, is_elevated, is_foreground_elevated_inaccessible,
     is_logon_task_installed, is_maximized, is_resizable, is_snappable, is_valid_window,
-    monitor_index_for_window, place_window, read_current_snap_settings, restore_saved_settings,
+    monitor_index_for_window, place_window, place_window_with_monitors, read_current_snap_settings,
+    restore_all_window_corners, restore_saved_settings, restore_window_corners,
     uninstall_logon_task, visible_rect, window_class_name, KeyboardHook, SettingsGuard,
     SnapCommand, DEFAULT_FULL_DISABLE_SNAP,
 };
@@ -520,7 +521,7 @@ fn run_event_loop(
         }
     }
 
-    // 6. Deterministic shutdown order: cancel animations -> stop hooks/controllers -> restore settings.
+    // 6. Deterministic shutdown order: cancel animations -> stop hooks/controllers -> restore corners & settings.
     tracer.trace("shutdown", json!({}));
     animator.cancel_all();
     keyboard_hook.stop();
@@ -531,6 +532,7 @@ fn run_event_loop(
     if let Some(handle) = key_fwd_thread {
         let _ = handle.join();
     }
+    restore_all_window_corners();
     if let Err(err) = settings_guard.restore() {
         eprintln!("wws: warning: failed to restore snap settings cleanly: {err}");
     }
@@ -710,10 +712,11 @@ fn handle_keyboard_snap(
     let tracer_for_apply = Arc::clone(tracer);
     let work_area = target_mon.work_area;
     let app_for_apply = app_name.clone();
+    let monitors_for_apply = monitors;
 
     animator.animate_snap(hwnd, from_rect, target_rect, app_name, move |rect| {
         let hw = hwnd_from_raw(hwnd_raw);
-        match place_window(hw, rect, work_area, maximize) {
+        match place_window_with_monitors(hw, rect, work_area, &monitors_for_apply, maximize) {
             Ok(placed) => {
                 if let Ok(mut map) = states_for_apply.lock() {
                     if let Some(entry) = map.get_mut(&hwnd_raw) {
@@ -763,6 +766,7 @@ fn handle_mouse_event(
         MouseEvent::DragStarted { hwnd } => {
             let hw = hwnd_from_raw(hwnd);
             let _ = animator.cancel_for(hw);
+            restore_window_corners(hw);
             if let Ok(mut map) = states.lock() {
                 map.remove(&hwnd);
             }
@@ -771,6 +775,7 @@ fn handle_mouse_event(
         MouseEvent::Resized { hwnd } => {
             let hw = hwnd_from_raw(hwnd);
             let _ = animator.cancel_for(hw);
+            restore_window_corners(hw);
             if let Ok(mut map) = states.lock() {
                 map.remove(&hwnd);
             }
@@ -780,6 +785,8 @@ fn handle_mouse_event(
             hwnd,
             restored_rect,
         } => {
+            let hw = hwnd_from_raw(hwnd);
+            restore_window_corners(hw);
             if let Ok(mut map) = states.lock() {
                 map.remove(&hwnd);
             }
@@ -791,6 +798,7 @@ fn handle_mouse_event(
         MouseEvent::WindowDestroyed { hwnd } => {
             let hw = hwnd_from_raw(hwnd);
             let _ = animator.cancel_for(hw);
+            restore_window_corners(hw);
             if let Ok(mut map) = states.lock() {
                 map.remove(&hwnd);
             }
