@@ -3,8 +3,8 @@
 //!
 //! Layout per monitor work area:
 //! - Top-left corner                        -> Top-left quarter
-//! - Top edge (left/right outside mid 1/3)  -> Top half
-//! - Top edge (center third)                -> Full (maximize within work area)
+//! - Top edge (left/right outside mid 20%)  -> Top half
+//! - Top edge (center 20%)                  -> Full (maximize within work area)
 //! - Top-right corner                       -> Top-right quarter
 //! - Left edge (middle)                     -> Left half
 //! - Center (interior)                      -> None (no snap)
@@ -253,10 +253,10 @@ pub fn hit_test_zone(
         (SnapZone::BottomRight, shared)
     } else if near_top {
         // Top edge split by horizontal position:
-        // - Center third [1/3 .. 2/3) of the monitor work area -> Full (maximize)
-        // - Left and right outer thirds (between top corners and center third) -> Top half
-        let center_start = wa.left() + wa.width / 3;
-        let center_end = wa.left() + (wa.width * 2) / 3;
+        // - Center 20% [2/5 .. 3/5) of the monitor work area -> Full (maximize)
+        // - Left and right bands (between top corners and center 20%) -> Top half
+        let center_start = wa.left() + (wa.width * 2) / 5;
+        let center_end = wa.left() + (wa.width * 3) / 5;
         let top_zone = if cursor_x >= center_start && cursor_x < center_end {
             SnapZone::Full
         } else {

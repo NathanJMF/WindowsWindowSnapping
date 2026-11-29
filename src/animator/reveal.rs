@@ -48,6 +48,10 @@ const REAIM_MS: f64 = 40.0;
 /// as soon as `outline` begins expanding past `before`.
 const TIER1_GROWING_EARLY_CAPTURE_MS: f64 = 16.0;
 
+/// Second early retry checkpoint (ms) in Tier 1 growing moves if the first
+/// capture at 16 ms had not yet seen the resized frame.
+const TIER1_GROWING_RETRY_CAPTURE_MS: f64 = 28.0;
+
 /// Brief settle hold (ms) in Tier 2 after `apply(to)` at landing so the target
 /// app can paint its first frame underneath the opaque overlay before fade-out
 /// (analogous to Ubuntu's `effects.coverState()`).
@@ -404,6 +408,27 @@ fn lerp_corner_radius(start: i32, end: i32, t: f64) -> i32 {
     (start as f64 + (end - start) as f64 * u).round() as i32
 }
 
+/// Returns `true` when a newly captured `after` snapshot reflects the resized
+/// target window rather than a stale pre-move frame.
+///
+/// Accepts captures matching either `path_end` or the window's live `drawn` size
+/// (so maximized windows or line-height-rounded apps that differ slightly from
+/// `path_end` still get their real 1:1 `after` layer).
+#[inline]
+pub(crate) fn is_valid_after_capture(
+    captured: Rect,
+    before: Rect,
+    drawn: Rect,
+    path_end: Rect,
+    tol: i32,
+) -> bool {
+    if same_size(captured, path_end, tol) {
+        return true;
+    }
+    let expects_resize = !same_size(before, path_end, tol);
+    same_size(captured, drawn, tol) && (!expects_resize || !same_size(captured, before, tol))
+}
+
 /// Port of `reveal.js::grantedFrame`: trusts a changed frame only when it is at
 /// least the requested size (a minimum size only ever enlarges) and aligned on at
 /// least one requested edge per axis within `tol`.
@@ -672,6 +697,7 @@ where
     let mut draws_us: Vec<i64> = Vec::with_capacity(64);
     let mut after_snap: Option<Snapshot> = None;
     let mut early_capture_attempted = false;
+    let mut early_retry_attempted = false;
     let mut handover_capture_attempted = false;
     let mut retry_capture_attempted = false;
     let mut handover_capture_ms: Option<f64> = None;
@@ -783,8 +809,8 @@ where
             last_damage_us,
         });
 
-        // Stage 1 (growing moves only): capture `after_snap` early (~16 ms, while
-        // ease-in-out has barely grown `outline`) so the real 1:1 reflowed window
+        // Stage 1 (growing moves only): capture `after_snap` early (~16 ms, with a
+        // 28 ms retry if the app hadn't resized yet) so the real 1:1 reflowed window
         // sits underneath the fading `before` cover — matching Ubuntu's live actor!
         if path.growing()
             && !early_capture_attempted
@@ -794,7 +820,21 @@ where
             early_capture_attempted = true;
             if is_window_responsive(hwnd) {
                 if let Some(snap) = capture_window_with_alpha(hwnd, conceal.had_layered()) {
-                    if same_size(snap.bounds, path.end, size_tol) {
+                    if is_valid_after_capture(snap.bounds, before.bounds, drawn, path.end, size_tol) {
+                        after_snap = Some(snap);
+                    }
+                }
+            }
+        } else if path.growing()
+            && after_snap.is_none()
+            && !early_retry_attempted
+            && elapsed >= TIER1_GROWING_RETRY_CAPTURE_MS
+            && elapsed < path.duration - 20.0
+        {
+            early_retry_attempted = true;
+            if is_window_responsive(hwnd) {
+                if let Some(snap) = capture_window_with_alpha(hwnd, conceal.had_layered()) {
+                    if is_valid_after_capture(snap.bounds, before.bounds, drawn, path.end, size_tol) {
                         after_snap = Some(snap);
                     }
                 }
@@ -811,7 +851,7 @@ where
             handover_capture_ms = Some(elapsed);
             if is_window_responsive(hwnd) {
                 if let Some(snap) = capture_window_with_alpha(hwnd, conceal.had_layered()) {
-                    if same_size(snap.bounds, path.end, size_tol) {
+                    if is_valid_after_capture(snap.bounds, before.bounds, drawn, path.end, size_tol) {
                         after_snap = Some(snap);
                     }
                 }
@@ -825,7 +865,7 @@ where
             retry_capture_attempted = true;
             if is_window_responsive(hwnd) {
                 if let Some(snap) = capture_window_with_alpha(hwnd, conceal.had_layered()) {
-                    if same_size(snap.bounds, path.end, size_tol) {
+                    if is_valid_after_capture(snap.bounds, before.bounds, drawn, path.end, size_tol) {
                         after_snap = Some(snap);
                     }
                 }
@@ -1229,6 +1269,20 @@ fn fade_out_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_valid_after_capture_accepts_drawn_size_for_rounded_or_clamped_apps() {
+        let before = Rect::new(0, 0, 960, 516);
+        let path_end = Rect::new(0, 0, 960, 1032);
+        // Line-height rounded console/editor settles 10px shorter than path_end:
+        let drawn = Rect::new(0, 0, 960, 1022);
+        assert!(is_valid_after_capture(drawn, before, drawn, path_end, 4));
+        // Stale capture still at `before` size must be rejected when resize is expected:
+        assert!(!is_valid_after_capture(before, before, before, path_end, 4));
+        // Lateral same-size move accepts same-size capture:
+        let lateral_end = Rect::new(960, 0, 960, 516);
+        assert!(is_valid_after_capture(lateral_end, before, lateral_end, lateral_end, 4));
+    }
 
     #[test]
     fn rect_contains_identifies_contained_shrinks_only() {

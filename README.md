@@ -50,7 +50,7 @@ What the uninstaller does automatically:
   - `Win+Down` never minimizes; `Win+Up` twice at the top outer edge maximizes locally.
   - `Win+Shift+Arrow` is left untouched for Windows' native monitor jump.
 - **Ubuntu-style mouse snapping (full, all 4 halves, all 4 quarters)**:
-  - Top edge center third = Full (maximize); left/right top-edge bands outside the center third = **Top half**; Left/Right/Bottom edges = halves; 4 corners = quarters; interior = none.
+  - Top edge center 20% = Full (maximize); left/right top-edge bands outside the center 20% = **Top half**; Left/Right/Bottom edges = halves; 4 corners = quarters; interior = none.
   - Translucent click-through frosted rounded preview overlay that never steals focus.
   - Shared-edge dwell filtering so casually dragging across monitors never false-triggers.
   - Drag-from-maximize and drag-out untiling restore pre-snap `untiled_rect` anchored proportionally under the cursor.

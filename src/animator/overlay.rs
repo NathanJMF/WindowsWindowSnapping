@@ -1,11 +1,11 @@
 //! Borderless, click-through, no-activate overlay window and optional live DWM
 //! thumbnail host spanning the virtual bounding box of `from ∪ to`.
 //!
-//! Renders cropped/anchored 1:1 "before" and "after" snapshots (with clean
-//! edge-clamped background fill — never stretching window text or UI — for any
-//! growing margin not yet covered by `after`) with anti-aliased rounded corners
-//! via `UpdateLayeredWindowIndirect` (with dirty-rect updates so multi-monitor
-//! crossings stay sub-millisecond).
+//! Renders cropped/anchored 1:1 "before" and "after" snapshots (with a clean
+//! theme-matched solid surface fill — never stretching window UI or streaking
+//! edge pixels — for any growing margin not yet covered by `after`) with
+//! anti-aliased rounded corners via `UpdateLayeredWindowIndirect` (with dirty-
+//! rect updates so multi-monitor crossings stay sub-millisecond).
 //!
 //! All Win32/GDI/DWM handles are owned by RAII `Drop` guards so an overlay or
 //! thumbnail can never be orphaned on cancel, error, or panic.
@@ -339,9 +339,9 @@ impl OverlayWindow {
 
             if layers.growing {
                 // Growing layer stack (bottom -> top) matching Ubuntu's reveal.js,
-                // WITHOUT ever stretching window content/text:
+                // WITHOUT stretching window UI or streaking edge pixels:
                 // 1. If `after` does not yet cover `outline`, fill `outline` with 1:1
-                //    `before` plus a clean inner-edge-clamped background extension.
+                //    `before` plus a clean solid theme-matched surface fill.
                 // 2. Reflowed 1:1 `after` snapshot underneath the fading cover (shown
                 //    immediately as soon as captured, just like Ubuntu's live actor).
                 // 3. Crisp 1:1 `before` cover on top, fading out (255 -> 0) during handover.
@@ -363,7 +363,7 @@ impl OverlayWindow {
                             &mut self.x_map_scratch,
                         );
                     } else {
-                        blit_edge_clamped_backdrop(
+                        blit_surface_fill_backdrop(
                             dst,
                             dst_w,
                             dst_h,
@@ -371,7 +371,6 @@ impl OverlayWindow {
                             layers.outline,
                             layers.before,
                             cover_layout,
-                            &mut self.x_map_scratch,
                         );
                         blit_snapshot_layer(
                             dst,
@@ -407,8 +406,8 @@ impl OverlayWindow {
                     }
                 } else {
                     // Before `after` is available (or in Tier 2 growing): draw 1:1 `before`
-                    // anchored cleanly with edge-clamped background fill (zero stretching).
-                    blit_edge_clamped_backdrop(
+                    // anchored cleanly with solid theme-matched surface fill (zero stretch/streaks).
+                    blit_surface_fill_backdrop(
                         dst,
                         dst_w,
                         dst_h,
@@ -416,12 +415,11 @@ impl OverlayWindow {
                         layers.outline,
                         layers.before,
                         cover_layout,
-                        &mut self.x_map_scratch,
                     );
                 }
             } else {
                 // Shrinking / same-size layer stack (bottom -> top) matching Ubuntu's reveal.js:
-                // 1. Crisp 1:1 `before` cropped to `outline` (with edge-clamp fallback only if
+                // 1. Crisp 1:1 `before` cropped to `outline` (with solid surface fallback only if
                 //    an interrupted animation started from a slightly smaller snapshot).
                 if layout_covers_outline(cover_layout, layers.outline) {
                     blit_snapshot_layer(
@@ -437,7 +435,7 @@ impl OverlayWindow {
                         &mut self.x_map_scratch,
                     );
                 } else {
-                    blit_edge_clamped_backdrop(
+                    blit_surface_fill_backdrop(
                         dst,
                         dst_w,
                         dst_h,
@@ -445,7 +443,6 @@ impl OverlayWindow {
                         layers.outline,
                         layers.before,
                         cover_layout,
-                        &mut self.x_map_scratch,
                     );
                 }
 
@@ -893,14 +890,69 @@ pub(crate) fn aligned_after_layout(
     snapshot_layout(outline, after.size(), anchor, false)
 }
 
-/// Blit `snap` at true 1:1 scale inside its anchored rect (`layout`), extending
-/// any uncovered margin of `outline` by clamping out-of-bounds coordinates to
-/// an inner edge strip inset past the 1–2 px Win11 window border.
+/// Sample the median premultiplied BGRA color across a sub-rectangle of `snap`.
+/// Using the per-channel median automatically rejects text, icons, scrollbars,
+/// and status-bar highlights so the fill matches the window's clean background.
+fn sample_median_bgra(snap: &Snapshot, x0: i32, y0: i32, x1: i32, y1: i32) -> [u8; 4] {
+    let sw = snap.width as i32;
+    let sh = snap.height as i32;
+    if sw <= 0 || sh <= 0 {
+        return [0, 0, 0, 255];
+    }
+    let lx0 = x0.clamp(0, sw - 1);
+    let ly0 = y0.clamp(0, sh - 1);
+    let lx1 = x1.clamp(lx0, sw - 1);
+    let ly1 = y1.clamp(ly0, sh - 1);
+
+    let mut bs = [0u8; 36];
+    let mut gs = [0u8; 36];
+    let mut rs = [0u8; 36];
+    let mut count = 0usize;
+    let stride = (snap.width as usize) * 4;
+
+    let gx = 6i32;
+    let gy = 6i32;
+    for iy in 0..gy {
+        let y = ly0 + ((ly1 - ly0) * iy) / (gy - 1);
+        for ix in 0..gx {
+            let x = lx0 + ((lx1 - lx0) * ix) / (gx - 1);
+            let off = (y as usize) * stride + (x as usize) * 4;
+            if off + 4 <= snap.bgra.len() {
+                bs[count] = snap.bgra[off];
+                gs[count] = snap.bgra[off + 1];
+                rs[count] = snap.bgra[off + 2];
+                count += 1;
+            }
+        }
+    }
+
+    if count == 0 {
+        return [0, 0, 0, 255];
+    }
+    bs[..count].sort_unstable();
+    gs[..count].sort_unstable();
+    rs[..count].sort_unstable();
+    let mid = count / 2;
+    [bs[mid], gs[mid], rs[mid], 255]
+}
+
+/// Fill a contiguous slice of BGRA pixels with a single solid premultiplied pixel.
+#[inline]
+fn fill_bgra_span(dst_row: &mut [u8], px: [u8; 4]) {
+    for chunk in dst_row.as_chunks_mut::<4>().0 {
+        *chunk = px;
+    }
+}
+
+/// Blit `snap` at true 1:1 scale inside its anchored rect (`layout`), filling
+/// any uncovered margin of `outline` with a clean, solid theme-matched surface
+/// color (titlebar color along the top strip when expanding horizontally, and
+/// client body color everywhere else).
 ///
-/// This fills growing margins with clean titlebar/background colors and NEVER
-/// stretches window text, icons, or controls.
+/// Unlike stretching or edge-clamping, this NEVER stretches text/UI and NEVER
+/// smears status bars or scrollbars into vertical/horizontal streaks.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn blit_edge_clamped_backdrop(
+pub(crate) fn blit_surface_fill_backdrop(
     dst: &mut [u8],
     dst_w: i32,
     dst_h: i32,
@@ -908,7 +960,6 @@ pub(crate) fn blit_edge_clamped_backdrop(
     outline: Rect,
     snap: &Snapshot,
     layout: SnapshotLayout,
-    x_map: &mut Vec<usize>,
 ) {
     if snap.width == 0 || snap.height == 0 || outline.is_empty() {
         return;
@@ -924,46 +975,77 @@ pub(crate) fn blit_edge_clamped_backdrop(
 
     let sw = snap.width as i32;
     let sh = snap.height as i32;
-    // Skip 1–2 px translucent Win11 frame border when extending out-of-bounds edges.
-    let inset_x = 3.min((sw - 1) / 2);
-    let inset_y = 3.min((sh - 1) / 2);
+
+    // Sample the clean interior client background (skipping titlebar, outer borders,
+    // scrollbar gutter, and bottom status bar when the window is large enough).
+    let margin_x = (sw / 10).clamp(2, 32).min((sw - 1) / 2);
+    let top_skip = 40.min((sh / 4).max(2)).min((sh - 1) / 2);
+    let bot_skip = 32.min((sh / 6).max(2)).min((sh - 1) / 2);
+    let body_color = sample_median_bgra(
+        snap,
+        margin_x,
+        top_skip,
+        (sw - 1 - margin_x).max(margin_x),
+        (sh - 1 - bot_skip).max(top_skip),
+    );
+
+    // Sample the titlebar band for clean horizontal expansion along the top strip.
+    let titlebar_h = if sh >= 64 { 32.min(sh / 4) } else { 0 };
+    let titlebar_color = if titlebar_h > 0 {
+        let tx0 = (sw / 5).min(sw - 1);
+        let tx1 = ((sw * 3) / 4).clamp(tx0, sw - 1);
+        let ty0 = 4.min(titlebar_h - 1);
+        let ty1 = (titlebar_h - 4).clamp(ty0, sh - 1);
+        sample_median_bgra(snap, tx0, ty0, tx1, ty1)
+    } else {
+        body_color
+    };
+
     let layout_left = layout.x.round() as i32;
     let layout_top = layout.y.round() as i32;
+    let layout_right = layout_left + sw;
+    let layout_bottom = layout_top + sh;
 
-    let cols = (clip_right - clip_left) as usize;
-    x_map.clear();
-    x_map.reserve(cols);
-    for screen_x in clip_left..clip_right {
-        let rx = screen_x - layout_left;
-        let sx = if rx < 0 {
-            inset_x
-        } else if rx >= sw {
-            (sw - 1 - inset_x).max(0)
-        } else {
-            rx
-        };
-        x_map.push((sx as usize) * 4);
-    }
+    // Horizontal intersection between `clip_left..clip_right` and `snap`'s 1:1 rect.
+    let copy_left = clip_left.max(layout_left).min(clip_right);
+    let copy_right = clip_right.min(layout_right).max(copy_left);
+    let left_fill_cols = (copy_left - clip_left) as usize;
+    let copy_cols = (copy_right - copy_left) as usize;
+    let right_fill_cols = (clip_right - copy_right) as usize;
+    let total_cols = (clip_right - clip_left) as usize;
 
     let dst_stride = (dst_w as usize) * 4;
     let src_stride = (snap.width as usize) * 4;
     let dx0 = (clip_left - origin.x) as usize;
+    let sx0 = (copy_left - layout_left).max(0) as usize;
 
     for screen_y in clip_top..clip_bottom {
-        let ry = screen_y - layout_top;
-        let sy = if ry < 0 {
-            inset_y
-        } else if ry >= sh {
-            (sh - 1 - inset_y).max(0)
-        } else {
-            ry
-        } as usize;
-        let src_row = &snap.bgra[sy * src_stride..(sy + 1) * src_stride];
         let dy = (screen_y - origin.y) as usize;
-        let dst_row = &mut dst[dy * dst_stride + dx0 * 4..dy * dst_stride + (dx0 + cols) * 4];
-        for (i, &src_off) in x_map.iter().enumerate() {
-            let dst_off = i * 4;
-            dst_row[dst_off..dst_off + 4].copy_from_slice(&src_row[src_off..src_off + 4]);
+        let dst_row = &mut dst[dy * dst_stride + dx0 * 4..dy * dst_stride + (dx0 + total_cols) * 4];
+
+        if screen_y >= layout_top && screen_y < layout_bottom && copy_cols > 0 {
+            let ry = screen_y - layout_top;
+            let fill_px = if ry < titlebar_h {
+                titlebar_color
+            } else {
+                body_color
+            };
+
+            let mid_start = left_fill_cols * 4;
+            let mid_end = mid_start + copy_cols * 4;
+            if left_fill_cols > 0 {
+                fill_bgra_span(&mut dst_row[..mid_start], fill_px);
+            }
+            let sy = ry as usize;
+            let src_start = sy * src_stride + sx0 * 4;
+            dst_row[mid_start..mid_end]
+                .copy_from_slice(&snap.bgra[src_start..src_start + copy_cols * 4]);
+            if right_fill_cols > 0 {
+                fill_bgra_span(&mut dst_row[mid_end..], fill_px);
+            }
+        } else {
+            // Above or below `snap`'s 1:1 vertical bounds: always solid body color (zero streaks).
+            fill_bgra_span(dst_row, body_color);
         }
     }
 }
@@ -1253,19 +1335,26 @@ mod tests {
     }
 
     #[test]
-    fn edge_clamped_backdrop_preserves_1to1_interior_and_extends_inner_edge_without_stretch() {
-        let origin = Rect::new(0, 0, 100, 100);
-        let mut dst = vec![0u8; (100 * 100 * 4) as usize];
+    fn surface_fill_backdrop_preserves_1to1_interior_without_stretch_or_vertical_streaks() {
+        let origin = Rect::new(0, 0, 120, 140);
+        let mut dst = vec![0u8; (120 * 140 * 4) as usize];
 
-        // 20x20 snapshot: dark 1px outer border [10,10,10,255], blue interior [200,0,0,255],
-        // and a bright green marker pixel at (10,10) to verify zero stretching.
-        let mut bgra = vec![0u8; 20 * 20 * 4];
-        for y in 0..20usize {
-            for x in 0..20usize {
-                let off = (y * 20 + x) * 4;
-                let px = if x == 0 || y == 0 || x == 19 || y == 19 {
-                    [10, 10, 10, 255]
-                } else if x == 10 && y == 10 {
+        // 80x80 snapshot: dark gray titlebar (top 20px), blue client body [200,0,0,255],
+        // a bright red bottom status bar (bottom 6px) with yellow icons, and a green
+        // interior marker at (40, 40).
+        let mut bgra = vec![0u8; 80 * 80 * 4];
+        for y in 0..80usize {
+            for x in 0..80usize {
+                let off = (y * 80 + x) * 4;
+                let px = if y < 20 {
+                    [40, 40, 40, 255]
+                } else if y >= 74 {
+                    if x % 8 < 4 {
+                        [0, 0, 220, 255] // red status bar
+                    } else {
+                        [0, 220, 220, 255] // yellow icon in status bar
+                    }
+                } else if x == 40 && y == 40 {
                     [0, 255, 0, 255]
                 } else {
                     [200, 0, 0, 255]
@@ -1274,37 +1363,33 @@ mod tests {
             }
         }
         let snap = Snapshot {
-            width: 20,
-            height: 20,
+            width: 80,
+            height: 80,
             bgra,
-            bounds: Rect::new(10, 10, 20, 20),
+            bounds: Rect::new(10, 10, 80, 80),
         };
-        let outline = Rect::new(10, 10, 60, 50);
+        let outline = Rect::new(10, 10, 100, 120);
         let layout = snapshot_layout(outline, snap.size(), Anchor::new(0.0, 0.0), false);
-        let mut x_map = Vec::new();
 
-        blit_edge_clamped_backdrop(
-            &mut dst,
-            100,
-            100,
-            origin,
-            outline,
-            &snap,
-            layout,
-            &mut x_map,
-        );
+        blit_surface_fill_backdrop(&mut dst, 120, 140, origin, outline, &snap, layout);
 
-        // Interior marker stays at exact 1:1 pixel (10+10, 10+10) = (20, 20) — NEVER stretched.
-        let marker = (20 * 100 + 20) * 4;
+        // Interior marker stays at exact 1:1 pixel (10+40, 10+40) = (50, 50) — NEVER stretched.
+        let marker = (50 * 120 + 50) * 4;
         assert_eq!(&dst[marker..marker + 4], &[0, 255, 0, 255]);
-        // Adjacent pixel (21, 20) stays blue (not stretched green!).
-        let next = (20 * 100 + 21) * 4;
+        let next = (50 * 120 + 51) * 4;
         assert_eq!(&dst[next..next + 4], &[200, 0, 0, 255]);
-        // Extended far corner inside outline gets clean inner-edge blue (skipping the 1px dark border).
-        let far_corner = (59 * 100 + 69) * 4;
-        assert_eq!(&dst[far_corner..far_corner + 4], &[200, 0, 0, 255]);
-        // Pixels outside outline stay fully transparent.
-        let outside = (60 * 100 + 70) * 4;
+
+        // Vertical expansion below the red/yellow status bar must be clean solid blue body
+        // color across the entire width — ZERO vertical streaks from the status bar!
+        for x in 10..110usize {
+            let below = (115 * 120 + x) * 4;
+            assert_eq!(&dst[below..below + 4], &[200, 0, 0, 255]);
+        }
+        // Horizontal expansion beside the titlebar gets clean titlebar gray.
+        let right_title = (18 * 120 + 100) * 4;
+        assert_eq!(&dst[right_title..right_title + 4], &[40, 40, 40, 255]);
+        // Pixels outside outline stay transparent.
+        let outside = (130 * 120 + 110) * 4;
         assert_eq!(&dst[outside..outside + 4], &[0, 0, 0, 0]);
     }
 
