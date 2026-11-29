@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 
@@ -143,6 +144,64 @@ impl Animator {
         for entry in entries {
             let _ = cancel_and_wait_entry(entry);
         }
+    }
+
+    /// Cancel every running snap animation and wait up to `timeout` total for
+    /// workers to finish RAII cleanup. If a worker is blocked on a hung target
+    /// window beyond `timeout`, detaches it so daemon shutdown and Windows
+    /// settings restoration are never prevented.
+    pub fn cancel_all_with_timeout(&self, timeout: Duration) {
+        let mut entries: Vec<ActiveEntry> = match self.active.lock() {
+            Ok(mut map) => map.drain().map(|(_, v)| v).collect(),
+            Err(_) => return,
+        };
+        for entry in &entries {
+            entry.cancel.store(true, Ordering::SeqCst);
+        }
+        let deadline = Instant::now() + timeout;
+        let current_tid = thread::current().id();
+        for entry in &mut entries {
+            let is_same_thread = entry
+                .worker_thread_id
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .is_some_and(|tid| tid == current_tid);
+            if is_same_thread {
+                continue;
+            }
+            let (lock, cvar) = &*entry.done;
+            let finished_in_time = if let Ok(mut finished) = lock.lock() {
+                loop {
+                    if *finished {
+                        break true;
+                    }
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        break false;
+                    };
+                    match cvar.wait_timeout(finished, rem) {
+                        Ok((g, wait_res)) => {
+                            finished = g;
+                            if wait_res.timed_out() {
+                                break *finished;
+                            }
+                        }
+                        Err(_) => break false,
+                    }
+                }
+            } else {
+                false
+            };
+            if finished_in_time {
+                if let Some(handle) = entry.join_handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+        // If any worker timed out while holding ConcealGuard, immediately restore
+        // opacity/ex-style on all still-concealed windows so shutdown never leaves
+        // a target window transparent.
+        reveal::restore_all_concealed_windows();
     }
 
     /// Start a non-blocking snap animation for `hwnd` from `from` to `to` on a

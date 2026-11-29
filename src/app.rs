@@ -21,17 +21,21 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND,
+    LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
     CTRL_SHUTDOWN_EVENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GetMessageW,
-    IsWindow, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage,
-    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW,
-    WS_OVERLAPPED,
+    IsWindow, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, MSG,
+    PM_REMOVE, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION,
+    WM_QUIT, WNDCLASSW, WS_OVERLAPPED,
 };
 
 use crate::animator::{
@@ -48,11 +52,64 @@ use crate::win32::{
     default_backup_path, enable_per_monitor_dpi_v2, enumerate_monitors, foreground_window,
     has_saved_backup, install_logon_task, is_elevated, is_foreground_elevated_inaccessible,
     is_logon_task_installed, is_maximized, is_resizable, is_snappable, is_valid_window,
-    monitor_index_for_window, place_window, place_window_with_monitors, read_current_snap_settings,
-    restore_all_window_corners, restore_saved_settings, restore_window_corners,
-    uninstall_logon_task, visible_rect, window_class_name, KeyboardHook, SettingsGuard,
-    SnapCommand, DEFAULT_FULL_DISABLE_SNAP,
+    monitor_index_for_window, normal_rect, place_window, place_window_with_monitors,
+    read_current_snap_settings, restore_all_window_corners, restore_saved_settings,
+    restore_window_corners, uninstall_logon_task, visible_rect, window_class_name, KeyboardHook,
+    SettingsGuard, SnapCommand, DEFAULT_FULL_DISABLE_SNAP,
 };
+
+/// Named per-session mutex ensuring at most one `wws`/`wwsw` daemon runs per
+/// interactive Windows session (and preventing `restore-settings` from racing
+/// against an active daemon).
+const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\WindowsWindowSnapping_SingleInstance";
+
+/// Outcome of attempting to acquire the single-instance daemon mutex.
+enum SingleInstanceAcquire {
+    Acquired(SingleInstanceGuard),
+    AlreadyRunning { elevated: bool },
+}
+
+/// RAII wrapper around the named single-instance Win32 mutex handle.
+struct SingleInstanceGuard(HANDLE);
+
+impl SingleInstanceGuard {
+    fn try_acquire() -> Result<SingleInstanceAcquire, String> {
+        Self::try_acquire_named(SINGLE_INSTANCE_MUTEX_NAME)
+    }
+
+    fn try_acquire_named(name: &str) -> Result<SingleInstanceAcquire, String> {
+        let wide = to_wide_null(name);
+        match unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) } {
+            Ok(handle) => {
+                let last_err = unsafe { GetLastError() };
+                if last_err == ERROR_ALREADY_EXISTS {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    Ok(SingleInstanceAcquire::AlreadyRunning { elevated: false })
+                } else {
+                    Ok(SingleInstanceAcquire::Acquired(Self(handle)))
+                }
+            }
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                // An elevated instance in this session owns the mutex with a
+                // higher-integrity DACL, which denies access to non-elevated callers.
+                Ok(SingleInstanceAcquire::AlreadyRunning { elevated: true })
+            }
+            Err(e) => Err(format!("CreateMutexW({name}) failed: {e}")),
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0 .0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
 
 /// Window class name for the hidden top-level shutdown/control window created
 /// while `wws`/`wwsw` is running.
@@ -73,6 +130,7 @@ const MAX_QUEUED: usize = 3;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static CLEANUP_COMPLETED: AtomicBool = AtomicBool::new(false);
+static IS_SESSION_ENDING: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_TX: Mutex<Option<mpsc::Sender<LoopEvent>>> = Mutex::new(None);
 
 #[derive(Debug, Clone)]
@@ -245,7 +303,7 @@ fn parse_run_flags(args: &[String]) -> Result<RunOptions, String> {
 fn print_usage() {
     println!(
         "\
-wws {version} - Ubuntu-style keyboard and 9-zone mouse window snapping for Windows
+wws {version} - Ubuntu-style keyboard and mouse window snapping for Windows
 
 USAGE:
     wws <COMMAND> [OPTIONS]
@@ -266,7 +324,7 @@ RUN OPTIONS:
     --safe-animation       Force Tier-2 zero-mutation snapshot animation
     --keep-win-arranging   Keep Windows SPI_SETWINARRANGING enabled (disables full-snap override)
     --full-disable-snap    Disable SPI_SETWINARRANGING (default; kept as alias)
-    --no-mouse-snap        Disable custom 9-zone mouse snapping controller",
+    --no-mouse-snap        Disable custom mouse snapping controller",
         version = env!("CARGO_PKG_VERSION")
     );
 }
@@ -319,17 +377,36 @@ fn cmd_stop() -> Result<(), String> {
         return Ok(());
     }
 
+    let mut access_denied = 0usize;
+    let mut posted = Vec::with_capacity(windows.len());
     for &hwnd in &windows {
-        let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        match unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
+            Ok(()) => posted.push(hwnd),
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                access_denied += 1;
+            }
+            Err(_) => {
+                // Window may have already closed; still track for alive check below.
+                posted.push(hwnd);
+            }
+        }
     }
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        let any_alive = windows.iter().any(|&h| unsafe { IsWindow(h).as_bool() });
-        if !any_alive {
-            break;
+    if !posted.is_empty() {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let any_alive = posted.iter().any(|&h| unsafe { IsWindow(h).as_bool() });
+            if !any_alive {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
         }
-        thread::sleep(Duration::from_millis(25));
+    }
+
+    if access_denied > 0 {
+        return Err(format!(
+            "access denied stopping {access_denied} running instance(s): they are running elevated; re-run `wws stop` from an Administrator terminal"
+        ));
     }
 
     let remaining = windows
@@ -412,6 +489,30 @@ fn cmd_uninstall() -> Result<(), String> {
 }
 
 fn cmd_restore_settings() -> Result<(), String> {
+    // Refuse to restore settings while a daemon is active (holding the mutex
+    // also prevents a daemon from starting concurrently during restoration).
+    let _instance_guard = match SingleInstanceGuard::try_acquire()? {
+        SingleInstanceAcquire::Acquired(guard) => {
+            if !find_control_windows().is_empty() {
+                return Err(
+                    "a wws/wwsw instance is currently running; run `wws stop` before restoring settings"
+                        .to_string(),
+                );
+            }
+            guard
+        }
+        SingleInstanceAcquire::AlreadyRunning { elevated } => {
+            let hint = if elevated {
+                "run `wws stop` from an Administrator terminal first"
+            } else {
+                "run `wws stop` first"
+            };
+            return Err(format!(
+                "cannot restore settings while a wws/wwsw daemon is running ({hint})"
+            ));
+        }
+    };
+
     let restored = restore_saved_settings()?;
     if restored {
         println!("wws: restored original Windows snap settings and cleared backup");
@@ -421,7 +522,10 @@ fn cmd_restore_settings() -> Result<(), String> {
     Ok(())
 }
 
-fn request_shutdown(wait_for_cleanup: bool) {
+fn request_shutdown(wait_for_cleanup: bool, session_ending: bool, pump_messages: bool) {
+    if session_ending {
+        IS_SESSION_ENDING.store(true, Ordering::SeqCst);
+    }
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
     if let Ok(guard) = SHUTDOWN_TX.lock() {
         if let Some(tx) = guard.as_ref() {
@@ -433,6 +537,19 @@ fn request_shutdown(wait_for_cleanup: bool) {
             if CLEANUP_COMPLETED.load(Ordering::SeqCst) {
                 break;
             }
+            if pump_messages {
+                let mut msg = MSG::default();
+                unsafe {
+                    while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        if msg.message == WM_QUIT {
+                            PostQuitMessage(msg.wParam.0 as i32);
+                            break;
+                        }
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -442,11 +559,12 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
     match ctrl_type {
         CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
         | CTRL_SHUTDOWN_EVENT => {
+            let session_ending = matches!(ctrl_type, CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT);
             let wait = matches!(
                 ctrl_type,
                 CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
             );
-            request_shutdown(wait);
+            request_shutdown(wait, session_ending, false);
             BOOL(1)
         }
         _ => BOOL(0),
@@ -456,6 +574,7 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
 fn install_ctrl_handler(tx: mpsc::Sender<LoopEvent>) {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     CLEANUP_COMPLETED.store(false, Ordering::SeqCst);
+    IS_SESSION_ENDING.store(false, Ordering::SeqCst);
     if let Ok(mut guard) = SHUTDOWN_TX.lock() {
         *guard = Some(tx);
     }
@@ -481,7 +600,7 @@ unsafe extern "system" fn control_wnd_proc(
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wparam.0 != 0 {
-                request_shutdown(true);
+                request_shutdown(true, true, true);
             }
             LRESULT(0)
         }
@@ -489,7 +608,7 @@ unsafe extern "system" fn control_wnd_proc(
             // Signal the event loop to tear down cleanly, leaving the control
             // window alive until `ControlWindowGuard::stop()` posts `WM_CTRL_DESTROY`
             // after all cleanup (animations, corners, Windows snap settings) finishes.
-            request_shutdown(false);
+            request_shutdown(false, false, false);
             LRESULT(0)
         }
         WM_CTRL_DESTROY => {
@@ -611,16 +730,22 @@ fn build_tracer(opts: &RunOptions) -> Result<Arc<Tracer>, String> {
 }
 
 fn cmd_run(opts: RunOptions) -> Result<(), String> {
+    let instance_guard = match SingleInstanceGuard::try_acquire()? {
+        SingleInstanceAcquire::Acquired(guard) => guard,
+        SingleInstanceAcquire::AlreadyRunning { .. } => {
+            println!("wws: another instance is already running");
+            return Ok(());
+        }
+    };
+
     enable_per_monitor_dpi_v2()?;
     let tracer = build_tracer(&opts)?;
     let (event_tx, event_rx) = mpsc::channel::<LoopEvent>();
     install_ctrl_handler(event_tx.clone());
 
-    let mut ctrl_window = ControlWindowGuard::start()?;
-    let run_result = run_event_loop(&opts, Arc::clone(&tracer), event_tx, event_rx);
+    let run_result = run_event_loop(&opts, Arc::clone(&tracer), event_tx, event_rx, instance_guard);
     tracer.flush();
     clear_ctrl_handler();
-    ctrl_window.stop();
     run_result
 }
 
@@ -629,6 +754,7 @@ fn run_event_loop(
     tracer: Arc<Tracer>,
     event_tx: mpsc::Sender<LoopEvent>,
     event_rx: mpsc::Receiver<LoopEvent>,
+    instance_guard: SingleInstanceGuard,
 ) -> Result<(), String> {
     // 1. Disable Windows native snap overlays/flyouts with crash-safe RAII restore.
     let mut settings_guard = SettingsGuard::apply(opts.full_disable_snap)?;
@@ -672,9 +798,9 @@ fn run_event_loop(
         })
         .ok();
 
-    // 4. Start custom 9-zone mouse snapping controller (unless disabled).
-    let mut mouse_controller = if opts.no_mouse_snap {
-        None
+    // 4. Start custom mouse snapping controller (unless disabled).
+    let (mut mouse_controller, mouse_fwd_thread) = if opts.no_mouse_snap {
+        (None, None)
     } else {
         let mouse_cfg = MouseConfig {
             enable_drag_from_maximize: opts.full_disable_snap,
@@ -682,7 +808,7 @@ fn run_event_loop(
         };
         let (ctrl, mouse_rx) = MouseController::start_channel(mouse_cfg, Arc::clone(&tracer))?;
         let mouse_fwd_tx = event_tx.clone();
-        let _ = thread::Builder::new()
+        let fwd_handle = thread::Builder::new()
             .name("wws-mouse-fwd".to_string())
             .spawn(move || {
                 while let Ok(ev) = mouse_rx.recv() {
@@ -690,20 +816,26 @@ fn run_event_loop(
                         break;
                     }
                 }
-            });
-        Some(ctrl)
+            })
+            .ok();
+        (Some(ctrl), fwd_handle)
     };
 
     let states: Arc<Mutex<HashMap<isize, WindowState>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut next_gen: u64 = 1;
     let mut deferred: VecDeque<LoopEvent> = VecDeque::new();
 
+    // 4b. Create the hidden control window ONLY after settings, keyboard hook,
+    //     and mouse controller are fully initialized so `wws status` reporting
+    //     `running instances : 1` guarantees the daemon is ready.
+    let mut ctrl_window = ControlWindowGuard::start()?;
+
     println!(
         "wws: active (Win+Arrow keyboard snapping{}). Press Ctrl+C or run `wws stop` to exit and restore settings.",
         if opts.no_mouse_snap {
             ""
         } else {
-            " + 9-zone mouse snapping"
+            " + mouse snapping"
         }
     );
     tracer.flush();
@@ -768,9 +900,10 @@ fn run_event_loop(
         }
     }
 
-    // 6. Deterministic shutdown order: cancel animations -> stop hooks/controllers -> restore corners & settings.
+    // 6. Deterministic shutdown order: cancel animations (bounded so a hung app
+    //    cannot block cleanup) -> stop hooks/controllers -> restore corners & settings.
     tracer.trace("shutdown", json!({}));
-    animator.cancel_all();
+    animator.cancel_all_with_timeout(Duration::from_millis(500));
     keyboard_hook.stop();
     if let Some(mut ctrl) = mouse_controller.take() {
         ctrl.stop();
@@ -779,11 +912,24 @@ fn run_event_loop(
     if let Some(handle) = key_fwd_thread {
         let _ = handle.join();
     }
+    if let Some(handle) = mouse_fwd_thread {
+        let _ = handle.join();
+    }
     restore_all_window_corners();
-    if let Err(err) = settings_guard.restore() {
+    let restore_res = if IS_SESSION_ENDING.load(Ordering::SeqCst) {
+        settings_guard.restore_quiet()
+    } else {
+        settings_guard.restore()
+    };
+    if let Err(err) = restore_res {
         eprintln!("wws: warning: failed to restore snap settings cleanly: {err}");
     }
     tracer.flush();
+    clear_ctrl_handler();
+    // Release the single-instance mutex BEFORE destroying the control window so
+    // `wws stop && wws restore-settings` / `wws stop && wws run` never race.
+    drop(instance_guard);
+    ctrl_window.stop();
     Ok(())
 }
 
@@ -931,10 +1077,15 @@ fn handle_keyboard_snap(
     }
 
     // Preserve pre-snap floating rect so dragging a keyboard-snapped window out
-    // restores its original floating dimensions.
+    // restores its original floating dimensions (including when starting from a
+    // natively-maximized window whose rcNormalPosition would otherwise be overwritten).
     if let Some(ctrl) = mouse_ctrl {
-        if !maximized && !tracked {
-            ctrl.record_tiled(hwnd, current_visible);
+        if !tracked {
+            if !maximized {
+                ctrl.record_tiled(hwnd, current_visible);
+            } else if let Some(floating) = normal_rect(hwnd) {
+                ctrl.record_tiled(hwnd, floating);
+            }
         }
     }
 
@@ -1064,6 +1215,9 @@ fn handle_mouse_snap(
     tracer: &Arc<Tracer>,
 ) {
     let hw = req.as_hwnd();
+    if !is_snappable(hw) || (!is_maximized(hw) && !is_resizable(hw)) {
+        return;
+    }
     let app_name = window_class_name(hw);
 
     // Per RULES.md: an already mouse-snapped window starts a fresh keyboard sequence.
@@ -1245,5 +1399,28 @@ mod tests {
                 .any(|h| h.0 as isize == hwnd.0 as isize),
             "control window should be destroyed after stop"
         );
+    }
+
+    #[test]
+    fn single_instance_guard_blocks_duplicate_until_dropped() {
+        let name = format!(
+            "Local\\WindowsWindowSnapping_TestMutex_{}",
+            std::process::id()
+        );
+        let guard = match SingleInstanceGuard::try_acquire_named(&name).unwrap() {
+            SingleInstanceAcquire::Acquired(g) => g,
+            SingleInstanceAcquire::AlreadyRunning { .. } => {
+                panic!("first acquisition of unique test mutex should succeed")
+            }
+        };
+        assert!(matches!(
+            SingleInstanceGuard::try_acquire_named(&name).unwrap(),
+            SingleInstanceAcquire::AlreadyRunning { .. }
+        ));
+        drop(guard);
+        assert!(matches!(
+            SingleInstanceGuard::try_acquire_named(&name).unwrap(),
+            SingleInstanceAcquire::Acquired(_)
+        ));
     }
 }

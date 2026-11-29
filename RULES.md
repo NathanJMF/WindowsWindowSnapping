@@ -88,13 +88,14 @@ Quarters always expand to a half first; only halves cross. Crossing never wraps 
 
 Thus Up twice maximizes locally if there is no monitor above. If a monitor is above, it arrives in that monitor's bottom half instead.
 
-## Mouse window snapping (9-zone Ubuntu style)
+## Mouse window snapping (Ubuntu style)
 
-Dragging a resizable window to the edges or corners of a monitor work area previews and snaps to 8 perimeter zones (with the interior acting as the 9th un-snapped zone):
+Dragging a resizable window to the edges or corners of a monitor work area previews and snaps to full, all four halves, or all four quarters:
 
 | Cursor target | Result |
 | --- | --- |
-| Top edge (middle) | Full (maximize within work area) |
+| Top edge (middle, quick release) | Full (maximize within work area) |
+| Top edge (middle, hover ~550 ms) | Top half (preview smoothly shifts from Full to Top half, matching Ubuntu Tiling Assistant) |
 | Left edge (middle) | Left half |
 | Right edge (middle) | Right half |
 | Bottom edge (middle) | Bottom half |

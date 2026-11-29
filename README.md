@@ -1,10 +1,12 @@
 # Windows Window Snapping (`wws`)
 
-Ubuntu-style keyboard (`Win+Arrow`) and 9-zone mouse window snapping with smooth DWM reveal animations for Windows 11/10, written in Rust using **exclusively documented, update-safe Win32/DWM APIs** (no undocumented DWM ordinals, no Explorer patching, no DLL injection).
+Ubuntu-style keyboard (`Win+Arrow`) and mouse window snapping with smooth DWM reveal animations for Windows 11/10, written in Rust using standard documented Win32/DWM APIs (plus Windows' `Explorer\Advanced` snap registry values and `PrintWindow` `PW_RENDERFULLCONTENT`) — **no undocumented DWM ordinals, no Explorer patching, and no DLL injection**.
 
-## Quick Install & Uninstall
+## Quick Install, Update & Uninstall
 
-### Install (one click / one command)
+### Install or update in place (one click / one command)
+
+Re-running the installer automatically **updates an existing installation in place** (stops the running daemon, replaces the binaries atomically, refreshes the logon task and shortcuts, and restarts `wwsw.exe`).
 
 - **From a local clone (easiest):** double-click **`install.cmd`** in File Explorer (or run `.\install.cmd` in any terminal).
 - **From any Windows PC (one-line PowerShell):**
@@ -15,13 +17,13 @@ Ubuntu-style keyboard (`Win+Arrow`) and 9-zone mouse window snapping with smooth
 What the installer does automatically:
 1. Builds standalone zero-dependency `wws.exe` + zero-console `wwsw.exe` (skipping the build if binaries are already up to date, or downloading the latest GitHub Release when run via `web-install.ps1`).
 2. Prompts once for Windows UAC elevation (pass `-Standard` for a non-elevated install) so snapping also works on Administrator apps like Task Manager and elevated terminals without UAC prompts at sign-in.
-3. Installs `wws.exe`, `wwsw.exe`, and a self-contained uninstaller into `%LOCALAPPDATA%\WindowsWindowSnapping`.
+3. Installs `wws.exe`, `wwsw.exe`, and a self-contained uninstaller into `%ProgramFiles%\WindowsWindowSnapping` (for the default elevated install, keeping elevated binaries out of user-writable folders) or `%LOCALAPPDATA%\WindowsWindowSnapping` (for `-Standard`). Per-user settings backups always live in `%LOCALAPPDATA%\WindowsWindowSnapping\saved-settings.json`.
 4. Registers:
    - Logon scheduled task (`WindowsWindowSnapping` → silent `wwsw.exe run`)
    - **Windows Settings → Apps → Installed Apps** entry (`Windows Window Snapping`)
    - Start Menu shortcuts (`Windows Window Snapping` & `Uninstall Windows Window Snapping`)
    - User `PATH` entry (so `wws status` / `wws stop` work in any terminal)
-5. Starts `wwsw.exe` immediately and disables Windows' built-in snapping, top Snap Bar drop-down, Snap Layouts flyout, and Snap Assist (backing up your original values first).
+5. Starts `wwsw.exe` immediately, verifies it is running, and disables Windows' built-in snapping, top Snap Bar drop-down, Snap Layouts flyout, and Snap Assist (backing up your original values first).
 
 ### Uninstall (reverts everything cleanly)
 
@@ -31,9 +33,9 @@ Pick whichever is easiest — all three run the exact same clean teardown:
 - Double-click **`uninstall.cmd`** (or run `.\uninstall.cmd` / `.\scripts\uninstall.ps1`)
 
 What the uninstaller does automatically:
-1. Auto-elevates via UAC if needed to stop an elevated daemon and remove its logon task.
+1. Auto-detects the install directory and auto-elevates via UAC if needed to stop an elevated daemon, remove its logon task, and delete Program Files binaries.
 2. Gracefully stops `wwsw.exe` / `wws.exe` and restores all snapped window corners and original Windows native snap settings (`SPI_SETWINARRANGING`, `SPI_SETDOCKMOVING`, `SPI_SETSNAPSIZING`, and `Explorer\Advanced` keys).
-3. Removes the logon scheduled task, Start Menu shortcuts, Windows Settings → Apps entry, User `PATH` entry, binaries, and `%LOCALAPPDATA%\WindowsWindowSnapping` (including self-cleanup when launched from Settings → Apps).
+3. Removes the logon scheduled task, Start Menu shortcuts, Windows Settings → Apps entry, User `PATH` entry, binaries, and install directory (including self-cleanup when launched from Settings → Apps).
 
 ---
 
@@ -47,8 +49,8 @@ What the uninstaller does automatically:
   - Purely geometric multi-monitor adjacency (mixed resolutions, Per-Monitor V2 DPI, negative virtual coordinates, no wrap).
   - `Win+Down` never minimizes; `Win+Up` twice at the top outer edge maximizes locally.
   - `Win+Shift+Arrow` is left untouched for Windows' native monitor jump.
-- **9-zone Ubuntu-style mouse snapping**:
-  - Top edge (middle) = Full (maximize), Left/Right/Bottom edges = halves, 4 corners = quarters, interior = none.
+- **Ubuntu-style mouse snapping (full, all 4 halves, all 4 quarters)**:
+  - Top edge (middle) = Full (maximize) on quick drop, or **Top half** when hovered for ~550 ms (matching Ubuntu Tiling Assistant); Left/Right/Bottom edges = halves; 4 corners = quarters; interior = none.
   - Translucent click-through frosted rounded preview overlay that never steals focus.
   - Shared-edge dwell filtering so casually dragging across monitors never false-triggers.
   - Drag-from-maximize and drag-out untiling restore pre-snap `untiled_rect` anchored proportionally under the cursor.
@@ -71,7 +73,7 @@ cargo build --release
 ## CLI Usage
 
 ```powershell
-# Run the snapping daemon (keyboard + 9-zone mouse snapping; also default when launched with no arguments)
+# Run the snapping daemon (keyboard + mouse snapping; also default when launched with no arguments)
 wws run          # console CLI
 wwsw.exe run     # zero-console background daemon (used by logon task)
 
@@ -88,21 +90,21 @@ wws run --no-mouse-snap
 
 # Register / remove logon scheduled task directly
 wws install
-wws install --elevated
+wws install --elevated  # requires binary installed under %ProgramFiles% and an Admin terminal
 wws uninstall
 
 # Inspect status (elevation, logon task, backup, snap settings, monitors)
 wws status
 
-# Restore backed-up Windows native snap settings manually (e.g. after a hard crash)
+# Restore backed-up Windows native snap settings manually (e.g. after a hard crash; daemon must be stopped)
 wws restore-settings
 ```
 
 ## Script Options
 
 ```powershell
-.\scripts\install.ps1                   # default: smart build + UAC elevated install + Apps entry + Start Menu + PATH + start now
-.\scripts\install.ps1 -Standard         # non-elevated install (no UAC prompt)
+.\scripts\install.ps1                   # default: smart build + UAC elevated install/update in Program Files + Apps entry + Start Menu + PATH + start now
+.\scripts\install.ps1 -Standard         # non-elevated per-user install in LocalAppData (no UAC prompt)
 .\scripts\install.ps1 -NoStart          # install without starting immediately
 .\scripts\install.ps1 -ForceBuild       # always run cargo build --release
 .\scripts\uninstall.ps1                 # auto-elevates if needed, restores settings, removes everything cleanly

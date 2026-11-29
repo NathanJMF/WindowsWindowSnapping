@@ -1,16 +1,18 @@
-//! Pure 9-zone Ubuntu-style mouse snapping hit-testing, shared-edge dwell
-//! filtering, and drag-out untile restoration math.
+//! Pure Ubuntu-style mouse snapping hit-testing, shared-edge dwell
+//! filtering, top-edge hover-to-top-half conversion, and drag-out untile
+//! restoration math.
 //!
-//! Layout of the 9 regions per monitor work area:
-//! - Top-left corner       -> Top-left quarter
-//! - Top edge (middle)     -> Full (maximize within work area)
-//! - Top-right corner      -> Top-right quarter
-//! - Left edge (middle)    -> Left half
-//! - Center (interior)     -> None (no snap)
-//! - Right edge (middle)   -> Right half
-//! - Bottom-left corner    -> Bottom-left quarter
-//! - Bottom edge (middle)  -> Bottom half
-//! - Bottom-right corner   -> Bottom-right quarter
+//! Layout per monitor work area:
+//! - Top-left corner             -> Top-left quarter
+//! - Top edge (middle, quick)    -> Full (maximize within work area)
+//! - Top edge (middle, hover)    -> Top half (after `top_half_dwell_ms`, matching Ubuntu Tiling Assistant)
+//! - Top-right corner            -> Top-right quarter
+//! - Left edge (middle)          -> Left half
+//! - Center (interior)           -> None (no snap)
+//! - Right edge (middle)         -> Right half
+//! - Bottom-left corner          -> Bottom-left quarter
+//! - Bottom edge (middle)        -> Bottom half
+//! - Bottom-right corner         -> Bottom-right quarter
 
 use serde::{Deserialize, Serialize};
 
@@ -18,11 +20,12 @@ use crate::core::engine::{rectangle, Direction, Horizontal, Layout, Vertical, FU
 use crate::core::geometry::{js_round, Rect};
 use crate::core::monitor::{monitor_containing_point, MonitorRect};
 
-/// Active mouse snap zone on a monitor (the 8 perimeter zones of the 9-zone grid).
+/// Active mouse snap zone on a monitor (full, all four halves, and all four quarters).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SnapZone {
     Full,
+    Top,
     Left,
     Right,
     Bottom,
@@ -33,8 +36,9 @@ pub enum SnapZone {
 }
 
 impl SnapZone {
-    pub const ALL: [SnapZone; 8] = [
+    pub const ALL: [SnapZone; 9] = [
         SnapZone::Full,
+        SnapZone::Top,
         SnapZone::Left,
         SnapZone::Right,
         SnapZone::Bottom,
@@ -48,6 +52,7 @@ impl SnapZone {
     pub const fn to_layout(self) -> Layout {
         match self {
             SnapZone::Full => FULL,
+            SnapZone::Top => Layout::new(None, Some(Vertical::Up)),
             SnapZone::Left => Layout::new(Some(Horizontal::Left), None),
             SnapZone::Right => Layout::new(Some(Horizontal::Right), None),
             SnapZone::Bottom => Layout::new(None, Some(Vertical::Down)),
@@ -70,6 +75,9 @@ pub struct ZoneHit {
     pub monitor_idx: usize,
     pub zone: SnapZone,
     pub target_rect: Rect,
+    /// Full usable work area of `monitors[monitor_idx]`, preserved so top-edge
+    /// hover conversion (`Full` -> `Top`) computes from the work area explicitly.
+    pub work_area: Rect,
     /// True when the triggered edge borders another monitor (subject to dwell).
     pub is_shared_edge: bool,
 }
@@ -85,6 +93,10 @@ pub struct ZoneConfig {
     pub corner_size_px: i32,
     /// Minimum dwell time (ms) before activating a zone on a shared monitor edge.
     pub shared_edge_dwell_ms: u32,
+    /// Hover duration (ms) at the top edge before `SnapZone::Full` morphs into
+    /// `SnapZone::Top` (top half), matching Ubuntu Tiling Assistant. Set to `0`
+    /// to keep the top edge permanently as Full (maximize).
+    pub top_half_dwell_ms: u32,
     /// Minimum drag distance (logical px at 96 DPI) before untiling a snapped window.
     pub drag_out_threshold_px: i32,
 }
@@ -96,6 +108,7 @@ impl Default for ZoneConfig {
             shared_edge_margin_px: 8,
             corner_size_px: 120,
             shared_edge_dwell_ms: 180,
+            top_half_dwell_ms: 550,
             drag_out_threshold_px: 16,
         }
     }
@@ -261,16 +274,23 @@ pub fn hit_test_zone(
         monitor_idx,
         zone,
         target_rect: zone.target_rect(wa),
+        work_area: wa,
         is_shared_edge,
     })
 }
 
-/// Stateful dwell filter so casually dragging a window across a shared monitor
-/// border does not false-trigger a snap zone unless the cursor dwells there.
+/// Stateful dwell filter for mouse snapping:
+/// 1. Prevents casually dragging across a shared monitor border from false-triggering
+///    until `shared_edge_dwell_ms` elapses.
+/// 2. Converts an active top-edge `SnapZone::Full` (maximize) preview into
+///    `SnapZone::Top` (top half) after hovering at the top edge for `top_half_dwell_ms`,
+///    matching Ubuntu Tiling Assistant.
 #[derive(Debug, Default, Clone)]
 pub struct ZoneDwellTracker {
     pending: Option<(ZoneHit, u64)>,
     active: Option<ZoneHit>,
+    /// `(monitor_idx, since_ms)` when `SnapZone::Full` became active on the top edge.
+    top_full_since: Option<(usize, u64)>,
 }
 
 impl ZoneDwellTracker {
@@ -285,6 +305,33 @@ impl ZoneDwellTracker {
     pub fn reset(&mut self) {
         self.pending = None;
         self.active = None;
+        self.top_full_since = None;
+    }
+
+    fn apply_top_half_dwell(&mut self, hit: ZoneHit, now_ms: u64, config: &ZoneConfig) -> ZoneHit {
+        if hit.zone != SnapZone::Full || config.top_half_dwell_ms == 0 {
+            self.top_full_since = None;
+            return hit;
+        }
+        match self.top_full_since {
+            Some((mon_idx, since_ms)) if mon_idx == hit.monitor_idx => {
+                if now_ms.saturating_sub(since_ms) >= config.top_half_dwell_ms as u64 {
+                    ZoneHit {
+                        monitor_idx: hit.monitor_idx,
+                        zone: SnapZone::Top,
+                        target_rect: SnapZone::Top.target_rect(hit.work_area),
+                        work_area: hit.work_area,
+                        is_shared_edge: hit.is_shared_edge,
+                    }
+                } else {
+                    hit
+                }
+            }
+            _ => {
+                self.top_full_since = Some((hit.monitor_idx, now_ms));
+                hit
+            }
+        }
     }
 
     /// Feed the latest hit-test result and monotonic timestamp `now_ms`.
@@ -296,31 +343,37 @@ impl ZoneDwellTracker {
         config: &ZoneConfig,
     ) -> Option<ZoneHit> {
         let Some(hit) = hit else {
-            self.pending = None;
-            self.active = None;
+            self.reset();
             return None;
         };
 
         if !hit.is_shared_edge || config.shared_edge_dwell_ms == 0 {
             self.pending = None;
-            self.active = Some(hit);
+            let resolved = self.apply_top_half_dwell(hit, now_ms, config);
+            self.active = Some(resolved);
             return self.active;
         }
 
         if let Some(act) = self.active {
-            if act.monitor_idx == hit.monitor_idx && act.zone == hit.zone {
-                self.active = Some(hit);
+            let same_zone = act.monitor_idx == hit.monitor_idx
+                && (act.zone == hit.zone
+                    || (act.zone == SnapZone::Top && hit.zone == SnapZone::Full));
+            if same_zone {
+                let resolved = self.apply_top_half_dwell(hit, now_ms, config);
+                self.active = Some(resolved);
                 return self.active;
             }
         }
 
+        self.top_full_since = None;
         match self.pending {
             Some((prev, since_ms))
                 if prev.monitor_idx == hit.monitor_idx && prev.zone == hit.zone =>
             {
                 if now_ms.saturating_sub(since_ms) >= config.shared_edge_dwell_ms as u64 {
                     self.pending = None;
-                    self.active = Some(hit);
+                    let resolved = self.apply_top_half_dwell(hit, now_ms, config);
+                    self.active = Some(resolved);
                     self.active
                 } else {
                     self.active = None;

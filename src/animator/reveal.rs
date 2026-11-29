@@ -4,22 +4,21 @@
 //! Direct behavioral port of UbuntuWindowSnapping's `reveal.js`, implemented
 //! exclusively with documented Win32/DWM APIs.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use serde_json::json;
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND};
-use windows::Win32::Graphics::Dwm::{
-    DwmFlush, DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED,
-};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetLayeredWindowAttributes, GetWindowLongPtrW, IsWindow, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SystemParametersInfoW, GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS,
-    LWA_ALPHA, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WS_EX_LAYERED,
+    DispatchMessageW, GetLayeredWindowAttributes, GetWindowLongPtrW, IsWindow, PeekMessageW,
+    PostQuitMessage, SetLayeredWindowAttributes, SetWindowLongPtrW, SystemParametersInfoW,
+    TranslateMessage, GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG, PM_REMOVE,
+    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_QUIT, WS_EX_LAYERED,
 };
 
 use crate::animator::capture::{
@@ -36,6 +35,9 @@ use crate::core::geometry::{
 use crate::core::handover::{Handover, HandoverInput, MIN_FADE_MS};
 use crate::core::layers::content_anchor;
 use crate::core::trace::{Timer, Tracer};
+use crate::win32::window::{
+    is_window_responsive, visible_frame_border_thickness, TransitionGuard,
+};
 
 /// Default base snap animation duration in milliseconds before `travel_duration` scaling.
 pub const DEFAULT_BASE_DURATION_MS: f64 = 120.0;
@@ -128,23 +130,71 @@ pub fn os_animations_enabled() -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ConcealRecord {
+    had_layered: bool,
+    original_layered: Option<(COLORREF, u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS)>,
+}
+
+fn active_concealed_windows() -> &'static Mutex<HashMap<isize, ConcealRecord>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, ConcealRecord>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn restore_conceal_attributes(hwnd: HWND, rec: ConcealRecord) {
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        if rec.had_layered {
+            if let Some((key, alpha, flags)) = rec.original_layered {
+                let _ = SetLayeredWindowAttributes(hwnd, key, alpha, flags);
+            } else {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            }
+        } else {
+            // Guarantee opacity is restored to 255 BEFORE stripping WS_EX_LAYERED so
+            // the window can NEVER remain invisible even if SetWindowLongPtrW fails.
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            // Clear ONLY WS_EX_LAYERED from the live style so unrelated ex-style bits
+            // changed by the app during reflow are never clobbered.
+            let current_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let cleared = current_ex_style & !(WS_EX_LAYERED.0 as isize);
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cleared);
+        }
+    }
+}
+
+/// Emergency shutdown fallback: restores opacity / `WS_EX_LAYERED` on any
+/// window still concealed by a timed-out/detached animation worker so process
+/// exit can never leave a target window transparent.
+pub(crate) fn restore_all_concealed_windows() {
+    let entries: Vec<(isize, ConcealRecord)> = active_concealed_windows()
+        .lock()
+        .map(|mut map| map.drain().collect())
+        .unwrap_or_default();
+    for (raw, rec) in entries {
+        restore_conceal_attributes(HWND(raw as *mut c_void), rec);
+    }
+}
+
 /// Bulletproof RAII concealment guard for Tier 1 animations.
 ///
-/// Temporarily sets `DWMWA_TRANSITIONS_FORCEDISABLED = TRUE` and conceals `hwnd`
-/// via `WS_EX_LAYERED` + `LWA_ALPHA = 0` so the app can reflow invisibly during
-/// the ~120ms travel.
+/// Temporarily disables DWM transitions (via refcounted [`TransitionGuard`]) and
+/// conceals `hwnd` via `WS_EX_LAYERED` + `LWA_ALPHA = 0` so the app can reflow
+/// invisibly during the ~120ms travel.
 ///
 /// On `restore()` or `Drop` (including cancel, error, or panic unwind):
 /// - Restores exact original layered attributes (if the window was already layered), OR
 /// - Sets `LWA_ALPHA = 255` first (so the window can NEVER remain invisible even if
-///   `SetWindowLongPtrW` fails) and then restores exact original `GWL_EXSTYLE`.
-/// - Restores `DWMWA_TRANSITIONS_FORCEDISABLED = FALSE`.
+///   `SetWindowLongPtrW` fails) and clears ONLY `WS_EX_LAYERED` from the current
+///   `GWL_EXSTYLE` so unrelated style bits modified in flight are preserved.
+/// - Releases its [`TransitionGuard`] reference.
 pub(crate) struct ConcealGuard {
     hwnd: HWND,
-    original_ex_style: isize,
     had_layered: bool,
     original_layered: Option<(COLORREF, u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS)>,
-    transitions_disabled: bool,
+    transition_guard: Option<TransitionGuard>,
     restored: bool,
 }
 
@@ -186,21 +236,13 @@ impl ConcealGuard {
                 None
             };
 
-            let disable_transitions = BOOL(1);
-            let transitions_disabled = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_TRANSITIONS_FORCEDISABLED,
-                &disable_transitions as *const BOOL as *const c_void,
-                size_of::<BOOL>() as u32,
-            )
-            .is_ok();
+            let transition_guard = Some(TransitionGuard::new(hwnd));
 
             let mut guard = Self {
                 hwnd,
-                original_ex_style,
                 had_layered,
                 original_layered,
-                transitions_disabled,
+                transition_guard,
                 restored: false,
             };
 
@@ -220,6 +262,16 @@ impl ConcealGuard {
                 return Err(());
             }
 
+            if let Ok(mut map) = active_concealed_windows().lock() {
+                map.insert(
+                    hwnd.0 as isize,
+                    ConcealRecord {
+                        had_layered,
+                        original_layered,
+                    },
+                );
+            }
+
             Ok(guard)
         }
     }
@@ -230,42 +282,44 @@ impl ConcealGuard {
         self.had_layered
     }
 
-    /// Idempotently restore the window's exact original styles, opacity, and DWM
-    /// transition setting. Safe to call explicitly on the landing beat and again in `Drop`.
+    /// Idempotently restore the window's layered attributes / `WS_EX_LAYERED` bit
+    /// and release our DWM transition suppression reference. Safe to call
+    /// explicitly on the landing beat and again in `Drop`.
     pub fn restore(&mut self) {
         if self.restored {
             return;
         }
         self.restored = true;
 
-        unsafe {
-            if !IsWindow(self.hwnd).as_bool() {
-                return;
-            }
+        if let Ok(mut map) = active_concealed_windows().lock() {
+            map.remove(&(self.hwnd.0 as isize));
+        }
 
-            if self.had_layered {
-                if let Some((key, alpha, flags)) = self.original_layered {
-                    let _ = SetLayeredWindowAttributes(self.hwnd, key, alpha, flags);
-                } else {
-                    let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
-                }
-                let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, self.original_ex_style);
-            } else {
-                // Guarantee opacity is restored to 255 BEFORE stripping WS_EX_LAYERED so
-                // the window can NEVER remain invisible even if SetWindowLongPtrW fails.
-                let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
-                let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, self.original_ex_style);
-            }
+        restore_conceal_attributes(
+            self.hwnd,
+            ConcealRecord {
+                had_layered: self.had_layered,
+                original_layered: self.original_layered,
+            },
+        );
 
-            if self.transitions_disabled {
-                let enable_transitions = BOOL(0);
-                let _ = DwmSetWindowAttribute(
-                    self.hwnd,
-                    DWMWA_TRANSITIONS_FORCEDISABLED,
-                    &enable_transitions as *const BOOL as *const c_void,
-                    size_of::<BOOL>() as u32,
-                );
+        self.transition_guard.take();
+    }
+}
+
+/// Non-blockingly drains any pending Win32 messages on the animation worker
+/// thread so our overlay window never stalls desktop broadcasts (`WM_SETTINGCHANGE`,
+/// `WM_THEMECHANGED`, `WM_DISPLAYCHANGE`), preserving `WM_QUIT` if encountered.
+fn drain_thread_messages() {
+    let mut msg = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT {
+                PostQuitMessage(msg.wParam.0 as i32);
+                break;
             }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
 }
@@ -317,21 +371,20 @@ impl VsyncPacer {
 
 /// Port of `reveal.js::grantedFrame`: trusts a changed frame only when it is at
 /// least the requested size (a minimum size only ever enlarges) and aligned on at
-/// least one requested edge per axis.
-pub(crate) fn granted_frame(drawn: Rect, to: Rect) -> Option<Rect> {
-    let aligned_x = (drawn.x - to.x).abs() <= DEFAULT_TOLERANCE
-        || (drawn.right() - to.right()).abs() <= DEFAULT_TOLERANCE;
-    let aligned_y = (drawn.y - to.y).abs() <= DEFAULT_TOLERANCE
-        || (drawn.bottom() - to.bottom()).abs() <= DEFAULT_TOLERANCE;
-    if drawn.width >= to.width - DEFAULT_TOLERANCE
-        && drawn.height >= to.height - DEFAULT_TOLERANCE
-        && aligned_x
-        && aligned_y
-    {
+/// least one requested edge per axis within `tol`.
+pub(crate) fn granted_frame_with_tolerance(drawn: Rect, to: Rect, tol: i32) -> Option<Rect> {
+    let aligned_x = (drawn.x - to.x).abs() <= tol || (drawn.right() - to.right()).abs() <= tol;
+    let aligned_y = (drawn.y - to.y).abs() <= tol || (drawn.bottom() - to.bottom()).abs() <= tol;
+    if drawn.width >= to.width - tol && drawn.height >= to.height - tol && aligned_x && aligned_y {
         Some(drawn)
     } else {
         None
     }
+}
+
+#[cfg(test)]
+pub(crate) fn granted_frame(drawn: Rect, to: Rect) -> Option<Rect> {
+    granted_frame_with_tolerance(drawn, to, DEFAULT_TOLERANCE)
 }
 
 /// Shared interruption state for an in-flight animation.
@@ -419,8 +472,14 @@ where
     }
 
     // 2. Capture "before" snapshot while the target window is still opaque & untouched.
-    let Some(before) = capture_window(hwnd) else {
-        // DRM-protected, minimized, or uncapturable window: place cleanly without animation.
+    //    Guard with `is_window_responsive` so a hung app cannot block `PrintWindow`.
+    let before = if is_window_responsive(hwnd) {
+        capture_window(hwnd)
+    } else {
+        None
+    };
+    let Some(before) = before else {
+        // Unresponsive, DRM-protected, minimized, or uncapturable window: place cleanly without animation.
         tracer.trace(
             "animate",
             json!({
@@ -574,9 +633,13 @@ where
     let mut prev_frame_us = tracer.now_us();
     let mut frames: u32 = 0;
     let mut pacer = VsyncPacer::default();
+    // Account for flush-border compensation on high-DPI displays (up to 2px/side
+    // = +4px width/height at 200% DPI) so reaim only fires on genuine min-size clamps.
+    let size_tol = DEFAULT_TOLERANCE.max(2 * visible_frame_border_thickness(hwnd));
 
     loop {
         pacer.wait();
+        drain_thread_messages();
 
         if cancel_state.is_cancelled() {
             let outline = cancel_state.get_outline();
@@ -602,7 +665,15 @@ where
         }
 
         if unsafe { !IsWindow(hwnd).as_bool() } {
-            break;
+            conceal.restore();
+            overlay.hide();
+            return SnapOutcome {
+                tier: AnimationTier::Tier1,
+                cancelled: true,
+                final_outline: cancel_state.get_outline(),
+                frames,
+                duration_ms,
+            };
         }
 
         let handler_timer = Timer::start();
@@ -622,11 +693,11 @@ where
 
         // Re-aim smoothly if the app settled on a larger minimum size than requested.
         if !handover.started()
-            && !same_size(drawn, path.end, DEFAULT_TOLERANCE)
-            && !same_size(drawn, start_size, DEFAULT_TOLERANCE)
+            && !same_size(drawn, path.end, size_tol)
+            && !same_size(drawn, start_size, size_tol)
         {
-            if let Some(g) = granted_frame(drawn, to) {
-                if !same_size(g, path.end, DEFAULT_TOLERANCE) {
+            if let Some(g) = granted_frame_with_tolerance(drawn, to, size_tol) {
+                if !same_size(g, path.end, size_tol) {
                     let was = path.retarget(elapsed, g, REAIM_MS);
                     handover.reset_sized();
                     tracer.trace(
@@ -646,7 +717,7 @@ where
         let outline = path.at(elapsed);
         cancel_state.set_outline(outline);
 
-        let sized = same_size(drawn, path.end, DEFAULT_TOLERANCE);
+        let sized = same_size(drawn, path.end, size_tol);
         let fade = handover.update(HandoverInput {
             elapsed,
             now_us,
@@ -656,11 +727,13 @@ where
 
         // When handover begins, attempt a single fresh PrintWindow capture of the
         // reflowed window so we can crossfade cleanly inside the overlay with
-        // preserved rounded corners. Pass `conceal.had_layered()` rather than
-        // inspecting the live `WS_EX_LAYERED` bit (which ConcealGuard set).
+        // preserved rounded corners. Guard with `is_window_responsive` so a hung
+        // app never stalls concealment teardown.
         if fade.is_some() && !after_capture_attempted {
             after_capture_attempted = true;
-            after_snap = capture_window_with_alpha(hwnd, conceal.had_layered());
+            if is_window_responsive(hwnd) {
+                after_snap = capture_window_with_alpha(hwnd, conceal.had_layered());
+            }
         }
 
         overlay.render_frame(&FrameLayers {
@@ -822,6 +895,7 @@ where
 
     loop {
         pacer.wait();
+        drain_thread_messages();
 
         if cancel_state.is_cancelled() {
             let outline = cancel_state.get_outline();
@@ -964,6 +1038,7 @@ fn fade_out_overlay(
     let timer = Timer::start();
     loop {
         pacer.wait();
+        drain_thread_messages();
         if cancel_state.is_cancelled() {
             return;
         }
@@ -1119,7 +1194,27 @@ mod tests {
         let after_panic_ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
         assert_eq!(after_panic_ex, orig_ex);
 
-        // 2. Already-layered window with custom alpha=180 MUST restore exact alpha=180.
+        // 2. Unrelated ex-style bit added while concealed MUST be preserved on restore.
+        {
+            use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE;
+            let _guard = ConcealGuard::engage(hwnd).expect("engage conceal for exstyle test");
+            let mid = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, mid | WS_EX_NOACTIVATE.0 as isize);
+            }
+        }
+        let after_extra_ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        assert_eq!((after_extra_ex as u32) & WS_EX_LAYERED.0, 0);
+        assert_ne!(
+            (after_extra_ex as u32) & windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE.0,
+            0,
+            "unrelated GWL_EXSTYLE bits changed during concealment must be preserved"
+        );
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex);
+        }
+
+        // 3. Already-layered window with custom alpha=180 MUST restore exact alpha=180.
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex | WS_EX_LAYERED.0 as isize);
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 180, LWA_ALPHA).unwrap();

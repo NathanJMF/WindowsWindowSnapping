@@ -9,7 +9,7 @@
 //! - Leaves `Win+Shift+Arrow`, `Win+Ctrl+Arrow`, `Win+Alt+Arrow` untouched.
 //! - Ignores keyboard autorepeat by tracking pressed/swallowed arrow state.
 //! - Swallows matched arrow keydown & keyup and injects a neutral `VK_NONAME`
-//!   (`0xFF`) mask key via `SendInput` so releasing `Win` never opens the
+//!   (`0xFC`) mask key via `SendInput` so releasing `Win` never opens the
 //!   Windows Start Menu.
 
 use std::cell::RefCell;
@@ -140,7 +140,7 @@ fn direction_from_vk(vk: u32) -> Option<Direction> {
     }
 }
 
-/// Injects a neutral `VK_NONAME` (`0xFF`) keydown + keyup while `Win` is held
+/// Injects a neutral `VK_NONAME` (`0xFC`) keydown + keyup while `Win` is held
 /// so releasing `Win` does not trigger the Start Menu.
 fn inject_start_menu_mask() {
     let inputs = [

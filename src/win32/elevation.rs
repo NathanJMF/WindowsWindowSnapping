@@ -6,14 +6,25 @@
 //! snapping of Task Manager and Administrator terminals.
 
 use std::ffi::c_void;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::mem::size_of;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+};
+use windows::Win32::Security::{
+    GetAce, GetAclInformation, GetTokenInformation, AclSizeInformation, TokenElevation,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// Scheduled Task name managed by `wws install` / `wws uninstall`.
@@ -21,6 +32,50 @@ pub const LOGON_TASK_NAME: &str = "WindowsWindowSnapping";
 
 /// Win32 `CREATE_NO_WINDOW` process creation flag to prevent console flash.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Win32 `FILE_ATTRIBUTE_REPARSE_POINT` attribute bit (symlinks, junctions, mount points).
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Win32 `ACCESS_ALLOWED_ACE_TYPE` constant.
+const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+/// Win32 `INHERIT_ONLY_ACE` flag (applies only to newly created children, not the object itself).
+const INHERIT_ONLY_ACE: u8 = 0x08;
+
+/// Access mask bits that allow modifying, replacing, deleting children, or taking ownership:
+/// `FILE_WRITE_DATA (0x0002)` | `FILE_APPEND_DATA (0x0004)` | `FILE_WRITE_EA (0x0010)` |
+/// `FILE_DELETE_CHILD (0x0040)` | `FILE_WRITE_ATTRIBUTES (0x0100)` | `DELETE (0x0001_0000)` |
+/// `WRITE_DAC (0x0004_0000)` | `WRITE_OWNER (0x0008_0000)` | `GENERIC_WRITE (0x4000_0000)` |
+/// `GENERIC_ALL (0x1000_0000)`.
+const WRITE_OR_MODIFY_ACCESS_MASK: u32 = 0x0002
+    | 0x0004
+    | 0x0010
+    | 0x0040
+    | 0x0100
+    | 0x0001_0000
+    | 0x0004_0000
+    | 0x0008_0000
+    | 0x4000_0000
+    | 0x1000_0000;
+
+/// Trusted system/administrator SIDs permitted to own or write elevated install directories/binaries.
+const TRUSTED_ADMIN_SIDS: &[&str] = &[
+    "S-1-5-18",     // NT AUTHORITY\SYSTEM
+    "S-1-5-32-544", // BUILTIN\Administrators
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", // NT SERVICE\TrustedInstaller
+];
+
+struct OwnedLocalMem(HLOCAL);
+
+impl Drop for OwnedLocalMem {
+    fn drop(&mut self) {
+        if !self.0 .0.is_null() {
+            unsafe {
+                let _ = LocalFree(self.0);
+            }
+        }
+    }
+}
 
 struct OwnedHandle(HANDLE);
 
@@ -178,12 +233,235 @@ fn encode_utf16le_with_bom(s: &str) -> Vec<u8> {
     bytes
 }
 
+fn program_files_roots() -> Vec<PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|root| {
+            fs::canonicalize(&root)
+                .map(|c| strip_verbatim_prefix(&c))
+                .unwrap_or(root)
+        })
+        .collect()
+}
+
+/// Returns `true` if `path` is located inside an administrator-protected
+/// `Program Files` directory (`%ProgramFiles%`, `%ProgramFiles(x86)%`, or
+/// `%ProgramW6432%`).
+pub fn is_admin_protected_install_path(path: &Path) -> bool {
+    let roots = program_files_roots();
+    is_path_under_any_root(path, &roots)
+}
+
+/// Validates that `path` (and every directory from `path` up through the
+/// matched `Program Files` root) lives under `Program Files`, contains no NTFS
+/// reparse points (symlinks/junctions), is owned by a trusted system/admin
+/// principal (`SYSTEM`, `Administrators`, or `TrustedInstaller`), and has a
+/// restrictive DACL that grants write/modify/delete-child access ONLY to those
+/// trusted system/admin principals.
+pub fn is_admin_write_protected_path(path: &Path) -> Result<(), String> {
+    let roots = program_files_roots();
+    let matched_root = find_matching_root(path, &roots).ok_or_else(|| {
+        format!(
+            "path '{}' is outside Program Files",
+            path.display()
+        )
+    })?;
+    reject_reparse_points_in_ancestry(path)?;
+
+    // Walk every path component from `path` up to and including `matched_root`.
+    let mut cur = path.to_path_buf();
+    loop {
+        verify_dacl_and_owner_admin_only(&cur)?;
+        if path_components_eq(&cur, &matched_root) {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent.to_path_buf();
+    }
+    Ok(())
+}
+
+fn reject_reparse_points_in_ancestry(path: &Path) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&cur).map_err(|e| {
+            format!(
+                "failed to inspect metadata for '{}': {e}",
+                cur.display()
+            )
+        })?;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(format!(
+                "path component '{}' is a reparse point (symlink/junction)",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn sid_to_string(sid: PSID) -> Result<String, String> {
+    if sid.0.is_null() {
+        return Err("null SID".to_string());
+    }
+    let mut wide_ptr = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(sid, &mut wide_ptr) }
+        .map_err(|e| format!("ConvertSidToStringSidW failed: {e}"))?;
+    let _mem = OwnedLocalMem(HLOCAL(wide_ptr.0.cast::<c_void>()));
+    let s = unsafe { wide_ptr.to_string() }
+        .map_err(|e| format!("invalid UTF-16 SID string: {e}"))?;
+    Ok(s)
+}
+
+fn is_trusted_admin_sid(sid_str: &str) -> bool {
+    TRUSTED_ADMIN_SIDS
+        .iter()
+        .any(|trusted| trusted.eq_ignore_ascii_case(sid_str))
+}
+
+fn verify_dacl_and_owner_admin_only(path: &Path) -> Result<(), String> {
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut owner_sid = PSID::default();
+    let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(wide.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            Some(&mut owner_sid),
+            None,
+            Some(&mut dacl_ptr),
+            None,
+            &mut sd,
+        )
+    };
+    let _sd_guard = OwnedLocalMem(HLOCAL(sd.0));
+
+    if status != ERROR_SUCCESS {
+        return Err(format!(
+            "GetNamedSecurityInfoW failed for '{}' (error {})",
+            path.display(),
+            status.0
+        ));
+    }
+
+    let owner_str = sid_to_string(owner_sid)
+        .map_err(|e| format!("failed to read owner SID for '{}': {e}", path.display()))?;
+    if !is_trusted_admin_sid(&owner_str) {
+        return Err(format!(
+            "'{}' is owned by untrusted principal {owner_str}",
+            path.display()
+        ));
+    }
+
+    if dacl_ptr.is_null() {
+        return Err(format!(
+            "'{}' has a null DACL (unrestricted write access)",
+            path.display()
+        ));
+    }
+
+    let mut size_info = ACL_SIZE_INFORMATION::default();
+    unsafe {
+        GetAclInformation(
+            dacl_ptr,
+            (&mut size_info as *mut ACL_SIZE_INFORMATION).cast::<c_void>(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    }
+    .map_err(|e| format!("GetAclInformation failed for '{}': {e}", path.display()))?;
+
+    for idx in 0..size_info.AceCount {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl_ptr, idx, &mut ace_ptr) }.is_err() || ace_ptr.is_null() {
+            return Err(format!(
+                "failed to inspect ACE #{idx} on '{}'",
+                path.display()
+            ));
+        }
+        let header = unsafe { &*(ace_ptr.cast::<ACE_HEADER>()) };
+        if header.AceType != ACCESS_ALLOWED_ACE_TYPE || (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
+            continue;
+        }
+        let allow_ace = unsafe { &*(ace_ptr.cast::<ACCESS_ALLOWED_ACE>()) };
+        if (allow_ace.Mask & WRITE_OR_MODIFY_ACCESS_MASK) == 0 {
+            continue;
+        }
+        let ace_sid = PSID((&allow_ace.SidStart as *const u32).cast::<c_void>().cast_mut());
+        let ace_sid_str = sid_to_string(ace_sid).map_err(|e| {
+            format!(
+                "failed to decode write ACE SID on '{}': {e}",
+                path.display()
+            )
+        })?;
+        if !is_trusted_admin_sid(&ace_sid_str) {
+            return Err(format!(
+                "'{}' grants write/modify/delete-child access to untrusted principal {ace_sid_str}",
+                path.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn path_components_lower(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect()
+}
+
+fn path_components_eq(a: &Path, b: &Path) -> bool {
+    path_components_lower(a) == path_components_lower(b)
+}
+
+fn find_matching_root(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let path_parts = path_components_lower(path);
+    if path_parts.is_empty() {
+        return None;
+    }
+    roots.iter().find_map(|root| {
+        let root_parts = path_components_lower(root);
+        if !root_parts.is_empty()
+            && path_parts.len() > root_parts.len()
+            && path_parts[..root_parts.len()] == root_parts[..]
+        {
+            Some(root.clone())
+        } else {
+            None
+        }
+    })
+}
+
+fn is_path_under_any_root(path: &Path, roots: &[PathBuf]) -> bool {
+    find_matching_root(path, roots).is_some()
+}
+
 /// Installs (or updates) a Task Scheduler logon task that launches
 /// `<exe_path> run` at user logon.
 ///
 /// When `elevated` is `true`, configures `RunLevel = HighestAvailable` so
 /// snapping works on elevated windows (Task Manager, Admin terminals) without
-/// UAC prompts at logon. Creating an elevated task requires an elevated shell.
+/// UAC prompts at logon. Creating an elevated task requires an elevated shell
+/// and an executable stored in an administrator-write-protected `Program Files`
+/// directory (verified for absence of reparse points and non-admin write ACEs).
 pub fn install_logon_task(exe_path: &Path, elevated: bool) -> Result<(), String> {
     if elevated && !is_elevated() {
         return Err(
@@ -191,21 +469,59 @@ pub fn install_logon_task(exe_path: &Path, elevated: bool) -> Result<(), String>
         );
     }
 
-    let canonical = fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
-    // Strip extended-length `\\?\` prefix if canonicalize added it, as Task Scheduler
-    // expects standard Win32 paths.
-    let clean_path = strip_verbatim_prefix(&canonical);
+    let clean_path = if elevated {
+        let canonical = fs::canonicalize(exe_path).map_err(|e| {
+            format!(
+                "failed to resolve executable path {} for elevated logon task: {e}",
+                exe_path.display()
+            )
+        })?;
+        let cleaned = strip_verbatim_prefix(&canonical);
+        is_admin_write_protected_path(&cleaned).map_err(|reason| {
+            format!(
+                "refusing to register an elevated (HighestAvailable) logon task for '{}': {reason}. Install into %ProgramFiles%\\WindowsWindowSnapping (via install.cmd) or omit --elevated for a standard per-user task.",
+                cleaned.display()
+            )
+        })?;
+        cleaned
+    } else {
+        let canonical = fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
+        strip_verbatim_prefix(&canonical)
+    };
 
     let user_id = current_user_id();
     let xml = build_logon_task_xml(&clean_path, elevated, user_id.as_deref());
     let xml_bytes = encode_utf16le_with_bom(&xml);
 
-    let temp_path = std::env::temp_dir().join(format!(
-        "wws-logon-task-{}.xml",
-        std::process::id()
+    // For elevated tasks, stage the temporary XML inside the verified
+    // admin-write-protected directory alongside `clean_path` (with `create_new`
+    // so symlinks/pre-planted files cannot hijack it) rather than user-writable %TEMP%.
+    let xml_dir = if elevated {
+        clean_path
+            .parent()
+            .ok_or_else(|| "cannot determine parent directory for elevated task XML".to_string())?
+            .to_path_buf()
+    } else {
+        std::env::temp_dir()
+    };
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_path = xml_dir.join(format!(
+        "wws-logon-task-{}-{}.xml",
+        std::process::id(),
+        nonce
     ));
-    fs::write(&temp_path, &xml_bytes)
-        .map_err(|e| format!("failed to write temporary task XML: {e}"))?;
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|e| format!("failed to create temporary task XML: {e}"))?;
+        file.write_all(&xml_bytes)
+            .map_err(|e| format!("failed to write temporary task XML: {e}"))?;
+    }
     let _temp_guard = TempFileGuard(temp_path.clone());
 
     let output = Command::new("schtasks.exe")
@@ -295,5 +611,48 @@ mod tests {
             strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\wws.exe")),
             PathBuf::from(r"\\server\share\wws.exe")
         );
+    }
+
+    #[test]
+    fn admin_protected_path_check_matches_program_files_only() {
+        let roots = vec![
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\Program Files (x86)"),
+        ];
+        assert!(is_path_under_any_root(
+            Path::new(r"C:\Program Files\WindowsWindowSnapping\wwsw.exe"),
+            &roots
+        ));
+        assert!(is_path_under_any_root(
+            Path::new(r"c:\program files\windowswindowsnapping\wws.exe"),
+            &roots
+        ));
+        assert!(!is_path_under_any_root(
+            Path::new(r"C:\Program FilesEvil\WindowsWindowSnapping\wwsw.exe"),
+            &roots
+        ));
+        assert!(!is_path_under_any_root(
+            Path::new(r"C:\Users\Alice\AppData\Local\WindowsWindowSnapping\wwsw.exe"),
+            &roots
+        ));
+        assert!(!is_path_under_any_root(Path::new(r"C:\Program Files"), &roots));
+    }
+
+    #[test]
+    fn dacl_verification_rejects_user_temp_and_accepts_system_protected_dir() {
+        let temp_dir = std::env::temp_dir();
+        assert!(
+            verify_dacl_and_owner_admin_only(&temp_dir).is_err(),
+            "user TEMP directory must be rejected as user-writable/user-owned"
+        );
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            let pf_path = PathBuf::from(pf);
+            if pf_path.exists() {
+                assert!(
+                    verify_dacl_and_owner_admin_only(&pf_path).is_ok(),
+                    "standard Program Files directory should pass DACL+owner write-protection check"
+                );
+            }
+        }
     }
 }

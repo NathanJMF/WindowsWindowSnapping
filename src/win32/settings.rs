@@ -112,7 +112,18 @@ pub(crate) trait SettingsBackend {
     fn broadcast_setting_change(&self);
 }
 
-struct Win32SettingsBackend;
+struct Win32SettingsBackend {
+    broadcast_changes: bool,
+}
+
+impl Win32SettingsBackend {
+    const LIVE: Self = Self {
+        broadcast_changes: true,
+    };
+    const QUIET: Self = Self {
+        broadcast_changes: false,
+    };
+}
 
 impl SettingsBackend for Win32SettingsBackend {
     fn get_spi_bool(&self, action: SYSTEM_PARAMETERS_INFO_ACTION) -> Result<bool, String> {
@@ -137,14 +148,14 @@ impl SettingsBackend for Win32SettingsBackend {
         // Legacy (< 0x1000) SPI_SET* boolean actions (SPI_SETWINARRANGING 0x0083,
         // SPI_SETSNAPSIZING 0x008F, SPI_SETDOCKMOVING 0x0091) read the boolean
         // from `uiParam` with `pvParam = None`.
+        let flags = if self.broadcast_changes {
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
+        } else {
+            SPIF_UPDATEINIFILE
+        };
         unsafe {
-            SystemParametersInfoW(
-                action,
-                u32::from(value),
-                None,
-                SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-            )
-            .map_err(|e| format!("SystemParametersInfoW(set {:?}={value}) failed: {e}", action.0))
+            SystemParametersInfoW(action, u32::from(value), None, flags)
+                .map_err(|e| format!("SystemParametersInfoW(set {:?}={value}) failed: {e}", action.0))
         }
     }
 
@@ -251,7 +262,13 @@ impl SettingsBackend for Win32SettingsBackend {
                 status.0
             ));
         }
-        if reg_type != REG_SZ || size == 0 {
+        if reg_type != REG_SZ {
+            return Err(format!(
+                "RegQueryValueExW({subkey}\\{name}) unexpected type {}",
+                reg_type.0
+            ));
+        }
+        if size == 0 {
             return Ok(Some(String::new()));
         }
         let mut buf: Vec<u16> = vec![0u16; (size as usize).div_ceil(2)];
@@ -307,6 +324,9 @@ impl SettingsBackend for Win32SettingsBackend {
     }
 
     fn broadcast_setting_change(&self) {
+        if !self.broadcast_changes {
+            return;
+        }
         for area_name in ["WindowArrangement", "TraySettings"] {
             let area = to_wide(area_name);
             unsafe {
@@ -412,7 +432,7 @@ pub fn has_saved_backup() -> bool {
 
 /// Reads the live Windows snap settings from SPI and HKCU.
 pub fn read_current_snap_settings() -> SnapSettingsSnapshot {
-    let backend = Win32SettingsBackend;
+    let backend = Win32SettingsBackend::LIVE;
     let mut explorer_advanced = BTreeMap::new();
     for &name in EXPLORER_ADVANCED_DWORD_VALUES {
         let val = backend
@@ -685,7 +705,7 @@ pub(crate) fn restore_with_backend(
 /// `Ok(false)` if no backup file existed.
 pub fn restore_saved_settings() -> Result<bool, String> {
     let path = default_backup_path()?;
-    restore_with_backend(&Win32SettingsBackend, &path)
+    restore_with_backend(&Win32SettingsBackend::LIVE, &path)
 }
 
 /// RAII guard that disables Windows native snapping while alive and restores
@@ -693,6 +713,7 @@ pub fn restore_saved_settings() -> Result<bool, String> {
 pub struct SettingsGuard {
     path: PathBuf,
     active: bool,
+    quiet_on_drop: bool,
 }
 
 impl SettingsGuard {
@@ -711,17 +732,38 @@ impl SettingsGuard {
 
     /// Same as [`Self::apply`], using a custom backup file path.
     pub fn apply_with_path(path: PathBuf, full_disable_snap: bool) -> Result<Self, String> {
-        apply_with_backend(&Win32SettingsBackend, &path, full_disable_snap)?;
-        Ok(Self { path, active: true })
+        apply_with_backend(&Win32SettingsBackend::LIVE, &path, full_disable_snap)?;
+        Ok(Self {
+            path,
+            active: true,
+            quiet_on_drop: false,
+        })
     }
 
-    /// Explicitly restores original settings and deletes the backup file if
-    /// all keys were cleanly restored.
+    /// Explicitly restores original settings, broadcasts `WM_SETTINGCHANGE`,
+    /// and deletes the backup file if all keys were cleanly restored.
     pub fn restore(&mut self) -> Result<(), String> {
+        self.restore_inner(true)
+    }
+
+    /// Restores original settings to the registry/INI without `SPIF_SENDCHANGE`
+    /// or `HWND_BROADCAST` (used during Windows logoff/shutdown so teardown
+    /// finishes in milliseconds without stalling on shutting-down windows).
+    pub fn restore_quiet(&mut self) -> Result<(), String> {
+        self.quiet_on_drop = true;
+        self.restore_inner(false)
+    }
+
+    fn restore_inner(&mut self, broadcast: bool) -> Result<(), String> {
         if !self.active {
             return Ok(());
         }
-        let res = restore_with_backend(&Win32SettingsBackend, &self.path);
+        let backend = if broadcast {
+            &Win32SettingsBackend::LIVE
+        } else {
+            &Win32SettingsBackend::QUIET
+        };
+        let res = restore_with_backend(backend, &self.path);
         match res {
             Ok(_) => {
                 self.active = false;
@@ -740,7 +782,7 @@ impl SettingsGuard {
 impl Drop for SettingsGuard {
     fn drop(&mut self) {
         if self.active {
-            let _ = self.restore();
+            let _ = self.restore_inner(!self.quiet_on_drop);
         }
     }
 }

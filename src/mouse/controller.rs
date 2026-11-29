@@ -5,9 +5,10 @@
 //! Per `RULES.md`:
 //! - Manual mouse movement, resizing, or mouse snapping resets that window's
 //!   keyboard snap sequence so the next `Win+Arrow` starts a fresh sequence.
-//! - Dropping a dragged window inside any of the 8 active perimeter zones
-//!   (Full at top, Left/Right/Bottom halves, 4 corners) saves its pre-snap
-//!   `untiled_rect` and invokes the placement/animation callback.
+//! - Dropping a dragged window inside any active perimeter zone (Full on quick
+//!   top-edge drop, Top half on top-edge hover, Left/Right/Bottom halves, or any
+//!   of the 4 corners) saves its pre-snap `untiled_rect` and invokes the
+//!   placement/animation callback.
 
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
@@ -471,6 +472,7 @@ mod tests {
             monitor_idx: 0,
             zone: SnapZone::Bottom,
             target_rect: bottom_rect,
+            work_area: mon.work_area,
             is_shared_edge: false,
         };
 
@@ -506,6 +508,7 @@ mod tests {
             monitor_idx: 0,
             zone: SnapZone::Full,
             target_rect: full_rect,
+            work_area: mon.work_area,
             is_shared_edge: false,
         };
 
@@ -540,6 +543,7 @@ mod tests {
             monitor_idx: 0,
             zone: SnapZone::Right,
             target_rect: SnapZone::Right.target_rect(mon.work_area),
+            work_area: mon.work_area,
             is_shared_edge: false,
         };
 
@@ -568,6 +572,7 @@ mod tests {
             monitor_idx: 0,
             zone: SnapZone::TopLeft,
             target_rect: SnapZone::TopLeft.target_rect(mon.work_area),
+            work_area: mon.work_area,
             is_shared_edge: false,
         };
 
