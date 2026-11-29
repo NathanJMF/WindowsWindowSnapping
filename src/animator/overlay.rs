@@ -1,10 +1,11 @@
 //! Borderless, click-through, no-activate overlay window and optional live DWM
 //! thumbnail host spanning the virtual bounding box of `from ∪ to`.
 //!
-//! Renders cropped/anchored "before" and "after" snapshots (plus stretched
-//! backdrop for growing moves per `core::layers::snapshot_layout`) with
-//! anti-aliased rounded corners via `UpdateLayeredWindowIndirect` (with dirty-
-//! rect updates so multi-monitor crossings stay sub-millisecond).
+//! Renders cropped/anchored 1:1 "before" and "after" snapshots (with clean
+//! edge-clamped background fill — never stretching window text or UI — for any
+//! growing margin not yet covered by `after`) with anti-aliased rounded corners
+//! via `UpdateLayeredWindowIndirect` (with dirty-rect updates so multi-monitor
+//! crossings stay sub-millisecond).
 //!
 //! All Win32/GDI/DWM handles are owned by RAII `Drop` guards so an overlay or
 //! thumbnail can never be orphaned on cancel, error, or panic.
@@ -35,8 +36,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowPos, ShowWindow,
     UpdateLayeredWindow, UpdateLayeredWindowIndirect, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WNDCLASSW, WS_EX_LAYERED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WNDCLASSW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -131,6 +132,9 @@ pub struct FrameLayers<'a> {
     pub before: &'a Snapshot,
     /// Optional freshly captured "after" snapshot once the app has reflowed.
     pub after: Option<&'a Snapshot>,
+    /// Optional target reference rect used to preserve exact sub-pixel flush-border
+    /// alignment of `after` relative to the landed window (`path.end`).
+    pub after_target: Option<Rect>,
     /// Handover crossfade progress (`0.0..=1.0`), or `None` before handover begins.
     pub fade: Option<f64>,
     /// Overall constant opacity (`0..=255`) applied to the overlay surface.
@@ -281,6 +285,25 @@ impl OverlayWindow {
         self.bounds
     }
 
+    /// Re-assert `HWND_TOPMOST` Z-order on this overlay without activating or
+    /// moving it. Call after `apply(to)` or `conceal.restore()` so the target
+    /// window can never jump above the animation overlay.
+    pub fn ensure_topmost(&self) {
+        if self.visible && !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+    }
+
     /// Composite the frame's layers into the overlay DIB and present via
     /// `UpdateLayeredWindowIndirect` (with dirty-rect optimization).
     pub fn render_frame(&mut self, layers: &FrameLayers<'_>) -> bool {
@@ -309,50 +332,98 @@ impl OverlayWindow {
         } else {
             let natural = layers.before.size();
             let fade = layers.fade.map(|f| f.clamp(0.0, 1.0));
+            let cover_layout = snapshot_layout(layers.outline, natural, layers.anchor, false);
+            let after_layout = layers
+                .after
+                .map(|after| aligned_after_layout(layers.outline, after, layers.after_target, layers.anchor));
 
             if layers.growing {
-                // Growing layer stack (bottom -> top) matching core::layers:
-                // 1. Stretched backdrop (before snapshot stretched to fill outline).
-                let backdrop_layout = snapshot_layout(layers.outline, natural, layers.anchor, true);
-                blit_snapshot_layer(
-                    dst,
-                    dst_w,
-                    dst_h,
-                    self.bounds,
-                    layers.outline,
-                    layers.before,
-                    backdrop_layout,
-                    255,
-                    false,
-                    &mut self.x_map_scratch,
-                );
+                // Growing layer stack (bottom -> top) matching Ubuntu's reveal.js,
+                // WITHOUT ever stretching window content/text:
+                // 1. If `after` does not yet cover `outline`, fill `outline` with 1:1
+                //    `before` plus a clean inner-edge-clamped background extension.
+                // 2. Reflowed 1:1 `after` snapshot underneath the fading cover (shown
+                //    immediately as soon as captured, just like Ubuntu's live actor).
+                // 3. Crisp 1:1 `before` cover on top, fading out (255 -> 0) during handover.
+                let after_covers = after_layout
+                    .is_some_and(|l| layout_covers_outline(l, layers.outline));
 
-                // 2. Reflowed "after" snapshot at true size underneath the fading cover.
-                if let Some(after) = layers.after {
-                    let after_layout =
-                        snapshot_layout(layers.outline, after.size(), layers.anchor, false);
-                    blit_snapshot_layer(
+                if let (Some(after), Some(a_layout)) = (layers.after, after_layout) {
+                    if after_covers {
+                        blit_snapshot_layer(
+                            dst,
+                            dst_w,
+                            dst_h,
+                            self.bounds,
+                            layers.outline,
+                            after,
+                            a_layout,
+                            255,
+                            false,
+                            &mut self.x_map_scratch,
+                        );
+                    } else {
+                        blit_edge_clamped_backdrop(
+                            dst,
+                            dst_w,
+                            dst_h,
+                            self.bounds,
+                            layers.outline,
+                            layers.before,
+                            cover_layout,
+                            &mut self.x_map_scratch,
+                        );
+                        blit_snapshot_layer(
+                            dst,
+                            dst_w,
+                            dst_h,
+                            self.bounds,
+                            layers.outline,
+                            after,
+                            a_layout,
+                            255,
+                            true,
+                            &mut self.x_map_scratch,
+                        );
+                    }
+
+                    let cover_alpha = match fade {
+                        Some(f) => ((1.0 - f) * 255.0).round() as u8,
+                        None => 255,
+                    };
+                    if cover_alpha > 0 {
+                        blit_snapshot_layer(
+                            dst,
+                            dst_w,
+                            dst_h,
+                            self.bounds,
+                            layers.outline,
+                            layers.before,
+                            cover_layout,
+                            cover_alpha,
+                            true,
+                            &mut self.x_map_scratch,
+                        );
+                    }
+                } else {
+                    // Before `after` is available (or in Tier 2 growing): draw 1:1 `before`
+                    // anchored cleanly with edge-clamped background fill (zero stretching).
+                    blit_edge_clamped_backdrop(
                         dst,
                         dst_w,
                         dst_h,
                         self.bounds,
                         layers.outline,
-                        after,
-                        after_layout,
-                        255,
-                        true,
+                        layers.before,
+                        cover_layout,
                         &mut self.x_map_scratch,
                     );
                 }
-
-                // 3. Crisp "before" snapshot at natural size on top, fading out during handover.
-                let cover_alpha = match fade {
-                    Some(f) if layers.after.is_some() => ((1.0 - f) * 255.0).round() as u8,
-                    _ => 255,
-                };
-                if cover_alpha > 0 {
-                    let cover_layout =
-                        snapshot_layout(layers.outline, natural, layers.anchor, false);
+            } else {
+                // Shrinking / same-size layer stack (bottom -> top) matching Ubuntu's reveal.js:
+                // 1. Crisp 1:1 `before` cropped to `outline` (with edge-clamp fallback only if
+                //    an interrupted animation started from a slightly smaller snapshot).
+                if layout_covers_outline(cover_layout, layers.outline) {
                     blit_snapshot_layer(
                         dst,
                         dst_w,
@@ -361,34 +432,27 @@ impl OverlayWindow {
                         layers.outline,
                         layers.before,
                         cover_layout,
-                        cover_alpha,
-                        true,
+                        255,
+                        false,
+                        &mut self.x_map_scratch,
+                    );
+                } else {
+                    blit_edge_clamped_backdrop(
+                        dst,
+                        dst_w,
+                        dst_h,
+                        self.bounds,
+                        layers.outline,
+                        layers.before,
+                        cover_layout,
                         &mut self.x_map_scratch,
                     );
                 }
-            } else {
-                // Shrinking layer stack (bottom -> top) matching core::layers:
-                // 1. Before snapshot (at least outline size, never scaled down).
-                let cover_layout = snapshot_layout(layers.outline, natural, layers.anchor, true);
-                blit_snapshot_layer(
-                    dst,
-                    dst_w,
-                    dst_h,
-                    self.bounds,
-                    layers.outline,
-                    layers.before,
-                    cover_layout,
-                    255,
-                    false,
-                    &mut self.x_map_scratch,
-                );
 
-                // 2. Reflowed "after" snapshot fading in on top at true size during handover.
-                if let (Some(after), Some(f)) = (layers.after, fade) {
+                // 2. Reflowed 1:1 `after` snapshot fading IN on top (0 -> 255) during handover.
+                if let (Some(after), Some(a_layout), Some(f)) = (layers.after, after_layout, fade) {
                     let live_alpha = (f * 255.0).round() as u8;
                     if live_alpha > 0 {
-                        let after_layout =
-                            snapshot_layout(layers.outline, after.size(), layers.anchor, false);
                         blit_snapshot_layer(
                             dst,
                             dst_w,
@@ -396,7 +460,7 @@ impl OverlayWindow {
                             self.bounds,
                             layers.outline,
                             after,
-                            after_layout,
+                            a_layout,
                             live_alpha,
                             true,
                             &mut self.x_map_scratch,
@@ -730,7 +794,17 @@ impl DwmThumbnailHost {
             }
 
             if show && opacity > 0 && !self.visible {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                // Use SetWindowPos(SWP_NOZORDER | SWP_SHOWWINDOW) instead of ShowWindow so
+                // any prior `insert_after(overlay.hwnd())` Z-order placement is preserved.
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                );
                 self.visible = true;
             } else if (!show || opacity == 0) && self.visible {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -767,6 +841,129 @@ impl Drop for DwmThumbnailHost {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 let _ = DestroyWindow(self.hwnd);
             }
+        }
+    }
+}
+
+/// Returns `true` if `layout` completely covers every pixel of `outline`.
+#[inline]
+pub(crate) fn layout_covers_outline(layout: SnapshotLayout, outline: Rect) -> bool {
+    let left = layout.x.round() as i32;
+    let top = layout.y.round() as i32;
+    let right = left + (layout.width.round() as i32).max(0);
+    let bottom = top + (layout.height.round() as i32).max(0);
+    left <= outline.x && top <= outline.y && right >= outline.right() && bottom >= outline.bottom()
+}
+
+/// Compute the 1:1 layout for `after`, preserving exact flush-border offset
+/// relative to `after_target` (`path.end`) when the landed window was expanded
+/// by 1–4 px on outer/seam edges so reveal has zero 1 px shift.
+pub(crate) fn aligned_after_layout(
+    outline: Rect,
+    after: &Snapshot,
+    after_target: Option<Rect>,
+    anchor: Anchor,
+) -> SnapshotLayout {
+    if let Some(target) = after_target {
+        let dx = after.bounds.x - target.x;
+        let dy = after.bounds.y - target.y;
+        let dw = after.bounds.width - target.width;
+        let dh = after.bounds.height - target.height;
+        // Apply flush-border offset only when `after.bounds` matches `target` within
+        // flush-border tolerance (up to 4 px per edge), so a stale/clamped capture
+        // falls back cleanly to standard anchored alignment.
+        if dx.abs() <= 4 && dy.abs() <= 4 && (0..=8).contains(&dw) && (0..=8).contains(&dh) {
+            let base = snapshot_layout(outline, target.size(), anchor, false);
+            let x = base.x + dx as f64;
+            let y = base.y + dy as f64;
+            return SnapshotLayout {
+                x,
+                y,
+                width: after.width as f64,
+                height: after.height as f64,
+                clip: crate::core::layers::ClipRect {
+                    x: outline.x as f64 - x,
+                    y: outline.y as f64 - y,
+                    width: outline.width as f64,
+                    height: outline.height as f64,
+                },
+            };
+        }
+    }
+    snapshot_layout(outline, after.size(), anchor, false)
+}
+
+/// Blit `snap` at true 1:1 scale inside its anchored rect (`layout`), extending
+/// any uncovered margin of `outline` by clamping out-of-bounds coordinates to
+/// an inner edge strip inset past the 1–2 px Win11 window border.
+///
+/// This fills growing margins with clean titlebar/background colors and NEVER
+/// stretches window text, icons, or controls.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn blit_edge_clamped_backdrop(
+    dst: &mut [u8],
+    dst_w: i32,
+    dst_h: i32,
+    origin: Rect,
+    outline: Rect,
+    snap: &Snapshot,
+    layout: SnapshotLayout,
+    x_map: &mut Vec<usize>,
+) {
+    if snap.width == 0 || snap.height == 0 || outline.is_empty() {
+        return;
+    }
+
+    let clip_left = outline.x.max(origin.x);
+    let clip_top = outline.y.max(origin.y);
+    let clip_right = outline.right().min(origin.x + dst_w);
+    let clip_bottom = outline.bottom().min(origin.y + dst_h);
+    if clip_right <= clip_left || clip_bottom <= clip_top {
+        return;
+    }
+
+    let sw = snap.width as i32;
+    let sh = snap.height as i32;
+    // Skip 1–2 px translucent Win11 frame border when extending out-of-bounds edges.
+    let inset_x = 3.min((sw - 1) / 2);
+    let inset_y = 3.min((sh - 1) / 2);
+    let layout_left = layout.x.round() as i32;
+    let layout_top = layout.y.round() as i32;
+
+    let cols = (clip_right - clip_left) as usize;
+    x_map.clear();
+    x_map.reserve(cols);
+    for screen_x in clip_left..clip_right {
+        let rx = screen_x - layout_left;
+        let sx = if rx < 0 {
+            inset_x
+        } else if rx >= sw {
+            (sw - 1 - inset_x).max(0)
+        } else {
+            rx
+        };
+        x_map.push((sx as usize) * 4);
+    }
+
+    let dst_stride = (dst_w as usize) * 4;
+    let src_stride = (snap.width as usize) * 4;
+    let dx0 = (clip_left - origin.x) as usize;
+
+    for screen_y in clip_top..clip_bottom {
+        let ry = screen_y - layout_top;
+        let sy = if ry < 0 {
+            inset_y
+        } else if ry >= sh {
+            (sh - 1 - inset_y).max(0)
+        } else {
+            ry
+        } as usize;
+        let src_row = &snap.bgra[sy * src_stride..(sy + 1) * src_stride];
+        let dy = (screen_y - origin.y) as usize;
+        let dst_row = &mut dst[dy * dst_stride + dx0 * 4..dy * dst_stride + (dx0 + cols) * 4];
+        for (i, &src_off) in x_map.iter().enumerate() {
+            let dst_off = i * 4;
+            dst_row[dst_off..dst_off + 4].copy_from_slice(&src_row[src_off..src_off + 4]);
         }
     }
 }
@@ -1056,15 +1253,37 @@ mod tests {
     }
 
     #[test]
-    fn blit_stretched_backdrop_fills_growing_outline() {
+    fn edge_clamped_backdrop_preserves_1to1_interior_and_extends_inner_edge_without_stretch() {
         let origin = Rect::new(0, 0, 100, 100);
         let mut dst = vec![0u8; (100 * 100 * 4) as usize];
-        let snap = solid_snapshot(Rect::new(0, 0, 20, 20), [50, 100, 150, 255]);
+
+        // 20x20 snapshot: dark 1px outer border [10,10,10,255], blue interior [200,0,0,255],
+        // and a bright green marker pixel at (10,10) to verify zero stretching.
+        let mut bgra = vec![0u8; 20 * 20 * 4];
+        for y in 0..20usize {
+            for x in 0..20usize {
+                let off = (y * 20 + x) * 4;
+                let px = if x == 0 || y == 0 || x == 19 || y == 19 {
+                    [10, 10, 10, 255]
+                } else if x == 10 && y == 10 {
+                    [0, 255, 0, 255]
+                } else {
+                    [200, 0, 0, 255]
+                };
+                bgra[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        let snap = Snapshot {
+            width: 20,
+            height: 20,
+            bgra,
+            bounds: Rect::new(10, 10, 20, 20),
+        };
         let outline = Rect::new(10, 10, 60, 50);
-        let layout = snapshot_layout(outline, snap.size(), Anchor::new(0.0, 0.0), true);
+        let layout = snapshot_layout(outline, snap.size(), Anchor::new(0.0, 0.0), false);
         let mut x_map = Vec::new();
 
-        blit_snapshot_layer(
+        blit_edge_clamped_backdrop(
             &mut dst,
             100,
             100,
@@ -1072,15 +1291,32 @@ mod tests {
             outline,
             &snap,
             layout,
-            255,
-            false,
             &mut x_map,
         );
 
+        // Interior marker stays at exact 1:1 pixel (10+10, 10+10) = (20, 20) — NEVER stretched.
+        let marker = (20 * 100 + 20) * 4;
+        assert_eq!(&dst[marker..marker + 4], &[0, 255, 0, 255]);
+        // Adjacent pixel (21, 20) stays blue (not stretched green!).
+        let next = (20 * 100 + 21) * 4;
+        assert_eq!(&dst[next..next + 4], &[200, 0, 0, 255]);
+        // Extended far corner inside outline gets clean inner-edge blue (skipping the 1px dark border).
         let far_corner = (59 * 100 + 69) * 4;
-        assert_eq!(&dst[far_corner..far_corner + 4], &[50, 100, 150, 255]);
+        assert_eq!(&dst[far_corner..far_corner + 4], &[200, 0, 0, 255]);
+        // Pixels outside outline stay fully transparent.
         let outside = (60 * 100 + 70) * 4;
         assert_eq!(&dst[outside..outside + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn aligned_after_layout_preserves_flush_border_offset_for_exact_reveal() {
+        let target = Rect::new(960, 0, 960, 1032);
+        // 1px flush-border expansion on left, top, right, bottom.
+        let after = solid_snapshot(Rect::new(959, -1, 962, 1034), [1, 2, 3, 255]);
+        let layout = aligned_after_layout(target, &after, Some(target), Anchor::new(1.0, 0.0));
+        assert_eq!(layout.x.round() as i32, 959);
+        assert_eq!(layout.y.round() as i32, -1);
+        assert!(layout_covers_outline(layout, target));
     }
 
     #[test]
@@ -1141,6 +1377,7 @@ mod tests {
                 growing: false,
                 before: &snap,
                 after: None,
+                after_target: None,
                 fade: None,
                 global_alpha: 0, // keep visually invisible during test
                 corner_radius: 8,

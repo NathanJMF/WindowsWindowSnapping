@@ -22,12 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::animator::capture::{
-    capture_window, capture_window_with_alpha, is_tier1_compatible, visible_frame_rect,
-    window_rect, Snapshot,
+    capture_window, capture_window_with_alpha, is_tier1_compatible, visible_frame_rect, Snapshot,
 };
-use crate::animator::overlay::{
-    corner_radius_for_window, DwmThumbnailHost, FrameLayers, OverlayWindow,
-};
+use crate::animator::overlay::{corner_radius_for_window, FrameLayers, OverlayWindow};
 use crate::core::follow_up::{follow_up_delay, FollowUpStore};
 use crate::core::geometry::{
     same_frame, same_size, travel_duration, EasedPath, Rect, DEFAULT_TOLERANCE,
@@ -36,7 +33,7 @@ use crate::core::handover::{Handover, HandoverInput, MIN_FADE_MS};
 use crate::core::layers::content_anchor;
 use crate::core::trace::{Timer, Tracer};
 use crate::win32::window::{
-    is_window_responsive, visible_frame_border_thickness, TransitionGuard,
+    is_maximized, is_window_responsive, visible_frame_border_thickness, TransitionGuard,
 };
 
 /// Default base snap animation duration in milliseconds before `travel_duration` scaling.
@@ -45,6 +42,16 @@ pub const DEFAULT_BASE_DURATION_MS: f64 = 120.0;
 /// Duration (ms) over which a re-aimed animation glides its end point to an app's
 /// granted minimum size (matches `reveal.js` `REAIM_MS`).
 const REAIM_MS: f64 = 40.0;
+
+/// Earliest elapsed time (ms) in Tier 1 growing moves to attempt an early
+/// `after_snap` capture so the reflowed layout sits underneath the fading cover
+/// as soon as `outline` begins expanding past `before`.
+const TIER1_GROWING_EARLY_CAPTURE_MS: f64 = 16.0;
+
+/// Brief settle hold (ms) in Tier 2 after `apply(to)` at landing so the target
+/// app can paint its first frame underneath the opaque overlay before fade-out
+/// (analogous to Ubuntu's `effects.coverState()`).
+const TIER2_LANDING_SETTLE_MS: f64 = 24.0;
 
 /// Smooth trailing fade-out duration (ms) in Tier 2 after the real window lands.
 const TIER2_LANDING_FADE_MS: f64 = 48.0;
@@ -369,6 +376,34 @@ impl VsyncPacer {
     }
 }
 
+/// Returns `true` if `outer` completely contains `inner` on both axes.
+#[inline]
+pub(crate) fn rect_contains(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.right() <= outer.right()
+        && inner.bottom() <= outer.bottom()
+}
+
+/// Effective physical corner radius of `hwnd`, returning `0` when maximized.
+fn effective_corner_radius(hwnd: HWND) -> i32 {
+    if is_maximized(hwnd) {
+        0
+    } else {
+        corner_radius_for_window(hwnd)
+    }
+}
+
+/// Linearly interpolate corner radius across `[0.0, 1.0]`.
+#[inline]
+fn lerp_corner_radius(start: i32, end: i32, t: f64) -> i32 {
+    if start == end {
+        return start;
+    }
+    let u = t.clamp(0.0, 1.0);
+    (start as f64 + (end - start) as f64 * u).round() as i32
+}
+
 /// Port of `reveal.js::grantedFrame`: trusts a changed frame only when it is at
 /// least the requested size (a minimum size only ever enlarges) and aligned on at
 /// least one requested edge per axis within `tol`.
@@ -517,22 +552,26 @@ where
         };
     };
 
-    let corner_radius = corner_radius_for_window(hwnd);
+    let start_corner_radius = effective_corner_radius(hwnd);
     let anchor = content_anchor(from, to);
     let path = EasedPath::new(from, to, duration_ms as f64);
 
-    // Show the initial "before" frame at `from` BEFORE concealing or moving the window
-    // so there is zero visual pop on frame 0.
+    // Show the initial 1:1 "before" frame at `from` AND wait one DwmFlush beat so
+    // DWM visibly composites the overlay on top of the window BEFORE concealing
+    // or moving it (zero 1-frame flash).
     overlay.render_frame(&FrameLayers {
         outline: from,
         anchor,
         growing: path.growing(),
         before: &before,
         after: None,
+        after_target: None,
         fade: None,
         global_alpha: 255,
-        corner_radius,
+        corner_radius: start_corner_radius,
     });
+    let mut pacer = VsyncPacer::default();
+    pacer.wait();
 
     // Decide Tier 1 vs Tier 2.
     let try_tier1 = !config.safe_animation && is_tier1_compatible(hwnd);
@@ -544,10 +583,11 @@ where
                 to,
                 app_name,
                 duration_ms,
-                corner_radius,
+                start_corner_radius,
                 before,
                 overlay,
                 conceal,
+                pacer,
                 cancel_state,
                 follow_ups,
                 tracer,
@@ -562,10 +602,10 @@ where
         to,
         app_name,
         duration_ms,
-        corner_radius,
-        config.enable_dwm_thumbnail,
+        start_corner_radius,
         before,
         overlay,
+        pacer,
         cancel_state,
         tracer,
         apply,
@@ -581,10 +621,11 @@ fn run_tier1<F>(
     to: Rect,
     app_name: &str,
     duration_ms: u32,
-    corner_radius: i32,
+    start_corner_radius: i32,
     before: Snapshot,
     mut overlay: OverlayWindow,
     mut conceal: ConcealGuard,
+    mut pacer: VsyncPacer,
     cancel_state: &CancelState,
     follow_ups: &Arc<Mutex<FollowUpStore>>,
     tracer: &Tracer,
@@ -619,20 +660,31 @@ where
     );
 
     // Ask the target app ONCE for its final size right at the beginning so it
-    // reflows in parallel with the ~120ms glide!
+    // reflows in parallel with the ~120ms glide, then re-assert topmost Z-order
+    // on the overlay (ShowWindow/SetWindowPos can raise the target window).
     apply(to);
+    overlay.ensure_topmost();
 
+    let end_corner_radius = effective_corner_radius(hwnd);
     let start_size = before.bounds;
     let mut last_drawn = visible_frame_rect(hwnd).unwrap_or(start_size);
     let mut last_damage_us = tracer.now_us();
     let mut draws_us: Vec<i64> = Vec::with_capacity(64);
     let mut after_snap: Option<Snapshot> = None;
-    let mut after_capture_attempted = false;
+    let mut early_capture_attempted = false;
+    let mut handover_capture_attempted = false;
+    let mut retry_capture_attempted = false;
+    let mut handover_capture_ms: Option<f64> = None;
+    let mut reflow_floor_crossed = false;
+
+    // On Windows, DWMWA_EXTENDED_FRAME_BOUNDS updates synchronously inside `apply(to)`
+    // before the app's UI/GPU thread finishes repainting. Give the app a realistic
+    // paint floor before marking `sized = true` for `Handover`'s `QUIET_MS` window.
+    let reflow_floor_ms = (duration_ms as f64 * 0.20).clamp(16.0, 24.0);
 
     let motion_timer = Timer::start();
     let mut prev_frame_us = tracer.now_us();
     let mut frames: u32 = 0;
-    let mut pacer = VsyncPacer::default();
     // Account for flush-border compensation on high-DPI displays (up to 2px/side
     // = +4px width/height at 200% DPI) so reaim only fires on genuine min-size clamps.
     let size_tol = DEFAULT_TOLERANCE.max(2 * visible_frame_border_thickness(hwnd));
@@ -717,7 +769,13 @@ where
         let outline = path.at(elapsed);
         cancel_state.set_outline(outline);
 
-        let sized = same_size(drawn, path.end, size_tol);
+        let rect_sized = same_size(drawn, path.end, size_tol);
+        if rect_sized && !reflow_floor_crossed && elapsed >= reflow_floor_ms {
+            reflow_floor_crossed = true;
+            last_damage_us = now_us;
+        }
+        let sized = rect_sized && reflow_floor_crossed;
+
         let fade = handover.update(HandoverInput {
             elapsed,
             now_us,
@@ -725,16 +783,57 @@ where
             last_damage_us,
         });
 
-        // When handover begins, attempt a single fresh PrintWindow capture of the
-        // reflowed window so we can crossfade cleanly inside the overlay with
-        // preserved rounded corners. Guard with `is_window_responsive` so a hung
-        // app never stalls concealment teardown.
-        if fade.is_some() && !after_capture_attempted {
-            after_capture_attempted = true;
+        // Stage 1 (growing moves only): capture `after_snap` early (~16 ms, while
+        // ease-in-out has barely grown `outline`) so the real 1:1 reflowed window
+        // sits underneath the fading `before` cover — matching Ubuntu's live actor!
+        if path.growing()
+            && !early_capture_attempted
+            && elapsed >= TIER1_GROWING_EARLY_CAPTURE_MS
+            && elapsed < path.duration - 24.0
+        {
+            early_capture_attempted = true;
             if is_window_responsive(hwnd) {
-                after_snap = capture_window_with_alpha(hwnd, conceal.had_layered());
+                if let Some(snap) = capture_window_with_alpha(hwnd, conceal.had_layered()) {
+                    if same_size(snap.bounds, path.end, size_tol) {
+                        after_snap = Some(snap);
+                    }
+                }
             }
         }
+
+        // Stage 2 (handover): capture (or refresh once for growing moves so slower
+        // Chromium/Electron reflows are crisp before crossfading out `before`).
+        if fade.is_some()
+            && !handover_capture_attempted
+            && elapsed < path.duration - 16.0
+        {
+            handover_capture_attempted = true;
+            handover_capture_ms = Some(elapsed);
+            if is_window_responsive(hwnd) {
+                if let Some(snap) = capture_window_with_alpha(hwnd, conceal.had_layered()) {
+                    if same_size(snap.bounds, path.end, size_tol) {
+                        after_snap = Some(snap);
+                    }
+                }
+            }
+        } else if fade.is_some()
+            && after_snap.is_none()
+            && !retry_capture_attempted
+            && handover_capture_ms.is_some_and(|t0| elapsed - t0 >= 24.0)
+            && elapsed < path.duration - 16.0
+        {
+            retry_capture_attempted = true;
+            if is_window_responsive(hwnd) {
+                if let Some(snap) = capture_window_with_alpha(hwnd, conceal.had_layered()) {
+                    if same_size(snap.bounds, path.end, size_tol) {
+                        after_snap = Some(snap);
+                    }
+                }
+            }
+        }
+
+        let corner_radius =
+            lerp_corner_radius(start_corner_radius, end_corner_radius, elapsed / path.duration);
 
         overlay.render_frame(&FrameLayers {
             outline,
@@ -742,6 +841,7 @@ where
             growing: path.growing(),
             before: &before,
             after: after_snap.as_ref(),
+            after_target: Some(path.end),
             fade,
             global_alpha: 255,
             corner_radius,
@@ -767,6 +867,7 @@ where
                 "fade_ms": handover.fade_ms,
                 "since_damage": ((now_us - last_damage_us) as f64 / 1000.0).round(),
                 "growing": path.growing(),
+                "has_after": after_snap.is_some(),
             }));
         }
 
@@ -794,28 +895,41 @@ where
     }
 
     // Same-beat reveal & drop:
-    // - If we already crossfaded in-flight via `after_snap`, restore the live
-    //   window and drop the overlay together on one DwmFlush beat.
+    // - If we already crossfaded in-flight via `after_snap`, render the final
+    //   landed frame at `path.end`, then restore the live window and drop the
+    //   overlay together on one DwmFlush beat.
     // - Otherwise, reveal the already-reflowed live window underneath the landed
-    //   overlay and smoothly fade the overlay out over the remaining fade time.
+    //   topmost overlay and smoothly fade the overlay out over the remaining fade time.
     let final_elapsed = motion_timer.elapsed_ms();
     if after_snap.is_some() {
+        overlay.render_frame(&FrameLayers {
+            outline: path.end,
+            anchor,
+            growing: path.growing(),
+            before: &before,
+            after: after_snap.as_ref(),
+            after_target: Some(path.end),
+            fade: Some(1.0),
+            global_alpha: 255,
+            corner_radius: end_corner_radius,
+        });
         pacer.wait();
         conceal.restore();
         overlay.hide();
     } else {
-        // Ensure overlay sits squarely at final `path.end` before revealing underneath.
         overlay.render_frame(&FrameLayers {
             outline: path.end,
             anchor,
             growing: path.growing(),
             before: &before,
             after: None,
+            after_target: None,
             fade: None,
             global_alpha: 255,
-            corner_radius,
+            corner_radius: end_corner_radius,
         });
         conceal.restore();
+        overlay.ensure_topmost();
 
         let fade_ms = handover
             .remaining(final_elapsed)
@@ -850,9 +964,13 @@ where
 /// Tier 2: Zero-mutation fallback. Never modifies target `GWL_EXSTYLE`, layered
 /// attributes, or `DWMWA_TRANSITIONS_FORCEDISABLED`.
 ///
-/// Animates the captured "before" snapshot along `EasedPath`, issues the single
-/// `apply(to)` placement call at landing while the overlay covers the jump, and
-/// smoothly fades out the overlay (optionally assisted by a live `DwmThumbnailHost`).
+/// - When `to` is completely contained inside `from` (e.g. Full -> Half or Half -> Quarter),
+///   `apply(to)` runs eagerly at `t = 0` while the opaque overlay covers 100% of `from`,
+///   so the real window stays hidden behind `outline` throughout the entire shrink (zero
+///   ghost window) and reflows in parallel for an in-flight `before -> after` crossfade!
+/// - Otherwise, animates 1:1 `before` (with clean edge-clamped fill, zero stretching) along
+///   `EasedPath`, issues `apply(to)` at landing, re-asserts `HWND_TOPMOST` on the overlay,
+///   holds briefly for the app to paint underneath, and smoothly fades the overlay out on top.
 #[allow(clippy::too_many_arguments)]
 fn run_tier2<F>(
     hwnd: HWND,
@@ -860,10 +978,10 @@ fn run_tier2<F>(
     to: Rect,
     app_name: &str,
     duration_ms: u32,
-    corner_radius: i32,
-    enable_dwm_thumbnail: bool,
+    start_corner_radius: i32,
     before: Snapshot,
     mut overlay: OverlayWindow,
+    mut pacer: VsyncPacer,
     cancel_state: &CancelState,
     tracer: &Tracer,
     apply: F,
@@ -873,6 +991,7 @@ where
 {
     let path = EasedPath::new(from, to, duration_ms as f64);
     let anchor = content_anchor(from, to);
+    let eager_shrink = !path.growing() && rect_contains(from, to);
 
     tracer.trace(
         "animate",
@@ -884,14 +1003,31 @@ where
             "duration": duration_ms,
             "duration_ms": duration_ms,
             "growing": path.growing(),
+            "eager_shrink": eager_shrink,
             "tier": AnimationTier::Tier2.as_str(),
         }),
     );
 
+    let mut apply_opt = Some(apply);
+    let end_corner_radius = if eager_shrink {
+        if let Some(f) = apply_opt.take() {
+            f(to);
+        }
+        overlay.ensure_topmost();
+        effective_corner_radius(hwnd)
+    } else {
+        start_corner_radius
+    };
+
+    let size_tol = DEFAULT_TOLERANCE.max(2 * visible_frame_border_thickness(hwnd));
+    let mut after_snap: Option<Snapshot> = None;
+    let mut after_capture_attempted = false;
+    let handover_start_ms = (duration_ms as f64 * 0.38).clamp(32.0, 48.0);
+    let handover_fade_ms = (duration_ms as f64 * 0.90 - handover_start_ms).max(MIN_FADE_MS);
+
     let motion_timer = Timer::start();
     let mut prev_frame_us = tracer.now_us();
     let mut frames: u32 = 0;
-    let mut pacer = VsyncPacer::default();
 
     loop {
         pacer.wait();
@@ -939,13 +1075,37 @@ where
         let outline = path.at(elapsed);
         cancel_state.set_outline(outline);
 
+        let fade = if eager_shrink && elapsed >= handover_start_ms {
+            if !after_capture_attempted && elapsed < path.duration - 16.0 {
+                after_capture_attempted = true;
+                if is_window_responsive(hwnd) {
+                    if let Some(snap) = capture_window(hwnd) {
+                        if same_size(snap.bounds, path.end, size_tol) {
+                            after_snap = Some(snap);
+                        }
+                    }
+                }
+            }
+            if after_snap.is_some() {
+                Some(((elapsed - handover_start_ms) / handover_fade_ms).clamp(0.0, 1.0))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let corner_radius =
+            lerp_corner_radius(start_corner_radius, end_corner_radius, elapsed / path.duration);
+
         overlay.render_frame(&FrameLayers {
             outline,
             anchor,
             growing: path.growing(),
             before: &before,
-            after: None,
-            fade: None,
+            after: after_snap.as_ref(),
+            after_target: Some(path.end),
+            fade,
             global_alpha: 255,
             corner_radius,
         });
@@ -964,6 +1124,7 @@ where
                 "curve": outline,
                 "end": path.end,
                 "growing": path.growing(),
+                "has_after": after_snap.is_some(),
             }));
         }
 
@@ -972,35 +1133,47 @@ where
         }
     }
 
-    // Commit placement ONCE while the overlay sits on top at `to` covering the resize jump.
-    apply(to);
-
-    // Optional GPU-composited live thumbnail crossfade when supported on the landed window.
-    let mut thumb = if enable_dwm_thumbnail {
-        let host = DwmThumbnailHost::new(overlay.bounds(), hwnd);
-        if let Some(ref h) = host {
-            h.insert_after(overlay.hwnd());
-        }
-        host
+    if eager_shrink && after_snap.is_some() {
+        // Real window is already seated and reflowed at `to`; drop overlay cleanly on one beat.
+        overlay.render_frame(&FrameLayers {
+            outline: to,
+            anchor,
+            growing: false,
+            before: &before,
+            after: after_snap.as_ref(),
+            after_target: Some(to),
+            fade: Some(1.0),
+            global_alpha: 255,
+            corner_radius: end_corner_radius,
+        });
+        pacer.wait();
+        overlay.hide();
     } else {
-        None
-    };
+        // Commit placement ONCE while the overlay sits strictly ON TOP at `to`.
+        if let Some(f) = apply_opt.take() {
+            f(to);
+        }
+        overlay.ensure_topmost();
 
-    if let Some(ref mut host) = thumb {
-        let vis = visible_frame_rect(hwnd).unwrap_or(to);
-        let raw = window_rect(hwnd).unwrap_or(vis);
-        let _ = host.update(to, vis, raw, anchor, 255, true);
+        // Brief settle beat while the overlay stays opaque on top so the app can
+        // paint its new size underneath before we smoothly fade out the overlay.
+        let settle_timer = Timer::start();
+        while !cancel_state.is_cancelled() && settle_timer.elapsed_ms() < TIER2_LANDING_SETTLE_MS {
+            pacer.wait();
+            drain_thread_messages();
+        }
+
+        // Smoothly fade the overlay out directly ON TOP of the landed real window.
+        if !cancel_state.is_cancelled() {
+            fade_out_overlay(
+                &mut overlay,
+                TIER2_LANDING_FADE_MS.max(MIN_FADE_MS),
+                cancel_state,
+                &mut pacer,
+            );
+        }
+        overlay.hide();
     }
-
-    // Smoothly fade the "before" snapshot overlay out over the landed real window.
-    fade_out_overlay(
-        &mut overlay,
-        TIER2_LANDING_FADE_MS.max(MIN_FADE_MS),
-        cancel_state,
-        &mut pacer,
-    );
-    drop(thumb);
-    overlay.hide();
 
     cancel_state.set_outline(to);
 
@@ -1056,6 +1229,28 @@ fn fade_out_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rect_contains_identifies_contained_shrinks_only() {
+        let full = Rect::new(0, 0, 1920, 1032);
+        let left_half = Rect::new(0, 0, 960, 1032);
+        let right_half = Rect::new(960, 0, 960, 1032);
+        let top_left = Rect::new(0, 0, 960, 516);
+        assert!(rect_contains(full, left_half));
+        assert!(rect_contains(full, top_left));
+        assert!(rect_contains(left_half, top_left));
+        assert!(!rect_contains(left_half, right_half));
+        assert!(!rect_contains(left_half, full));
+    }
+
+    #[test]
+    fn lerp_corner_radius_interpolates_and_clamps() {
+        assert_eq!(lerp_corner_radius(8, 0, 0.0), 8);
+        assert_eq!(lerp_corner_radius(8, 0, 0.5), 4);
+        assert_eq!(lerp_corner_radius(8, 0, 1.0), 0);
+        assert_eq!(lerp_corner_radius(8, 0, 2.0), 0);
+        assert_eq!(lerp_corner_radius(0, 8, -1.0), 0);
+    }
 
     #[test]
     fn granted_frame_accepts_enlarged_minimum_aligned_on_edge() {

@@ -449,82 +449,53 @@ fn mouse_zones_shared_edge_dwell_prevents_accidental_snap() {
 }
 
 #[test]
-fn mouse_zones_top_edge_hover_converts_full_to_top_half() {
+fn mouse_zones_top_edge_position_splits_corners_top_half_and_center_third_full() {
     let monitors = vec![
         make_mon(1, Rect::new(0, 0, 1920, 1080), 48, 96, true),
-        make_mon(2, Rect::new(0, -1080, 1920, 1080), 48, 96, false),
+        make_mon(2, Rect::new(-1920, 0, 1920, 1080), 48, 96, false),
     ];
     let cfg = ZoneConfig::default();
 
-    // 1. Outer top edge (monitor 1, top is outer) -> immediate Full, then Top half after 550ms
-    let outer_top = hit_test_zone(&monitors, 960, -1076, &cfg).unwrap();
-    assert_eq!(outer_top.monitor_idx, 1);
-    assert_eq!(outer_top.zone, SnapZone::Full);
-    assert!(!outer_top.is_shared_edge);
+    // Primary monitor [0..1920):
+    // - [0..120)     -> TopLeft
+    // - [120..640)   -> Top (top half)
+    // - [640..1280)  -> Full (center third)
+    // - [1280..1800) -> Top (top half)
+    // - [1800..1920) -> TopRight
+    assert_eq!(hit_test_zone(&monitors, 119, 4, &cfg).unwrap().zone, SnapZone::TopLeft);
+    let left_top = hit_test_zone(&monitors, 120, 4, &cfg).unwrap();
+    assert_eq!(left_top.zone, SnapZone::Top);
+    assert_eq!(left_top.target_rect, Rect::new(0, 0, 1920, 516));
+    assert_eq!(left_top.zone.to_layout(), Layout::new(None, Some(Vertical::Up)));
+    assert_eq!(hit_test_zone(&monitors, 639, 4, &cfg).unwrap().zone, SnapZone::Top);
 
+    let full_start = hit_test_zone(&monitors, 640, 4, &cfg).unwrap();
+    assert_eq!(full_start.zone, SnapZone::Full);
+    assert_eq!(full_start.target_rect, Rect::new(0, 0, 1920, 1032));
+    assert_eq!(hit_test_zone(&monitors, 960, 4, &cfg).unwrap().zone, SnapZone::Full);
+    assert_eq!(hit_test_zone(&monitors, 1279, 4, &cfg).unwrap().zone, SnapZone::Full);
+
+    let right_top = hit_test_zone(&monitors, 1280, 4, &cfg).unwrap();
+    assert_eq!(right_top.zone, SnapZone::Top);
+    assert_eq!(right_top.target_rect, Rect::new(0, 0, 1920, 516));
+    assert_eq!(hit_test_zone(&monitors, 1799, 4, &cfg).unwrap().zone, SnapZone::Top);
+    assert_eq!(hit_test_zone(&monitors, 1800, 4, &cfg).unwrap().zone, SnapZone::TopRight);
+
+    // Negative-coordinate left monitor [-1920..0):
+    assert_eq!(hit_test_zone(&monitors, -1801, 4, &cfg).unwrap().zone, SnapZone::TopLeft);
+    assert_eq!(hit_test_zone(&monitors, -1800, 4, &cfg).unwrap().zone, SnapZone::Top);
+    assert_eq!(hit_test_zone(&monitors, -1281, 4, &cfg).unwrap().zone, SnapZone::Top);
+    assert_eq!(hit_test_zone(&monitors, -1280, 4, &cfg).unwrap().zone, SnapZone::Full);
+    assert_eq!(hit_test_zone(&monitors, -641, 4, &cfg).unwrap().zone, SnapZone::Full);
+    assert_eq!(hit_test_zone(&monitors, -640, 4, &cfg).unwrap().zone, SnapZone::Top);
+    assert_eq!(hit_test_zone(&monitors, -121, 4, &cfg).unwrap().zone, SnapZone::Top);
+    assert_eq!(hit_test_zone(&monitors, -120, 4, &cfg).unwrap().zone, SnapZone::TopRight);
+
+    // No timer conversion: hovering in center third stays Full indefinitely.
     let mut dwell = ZoneDwellTracker::new();
-    let t0 = dwell.update(Some(outer_top), 1000, &cfg).unwrap();
-    assert_eq!(t0.zone, SnapZone::Full);
-    assert_eq!(t0.target_rect, Rect::new(0, -1080, 1920, 1032));
-
-    // Lateral movement along the top edge keeps the hover timer running
-    let outer_top_shifted = hit_test_zone(&monitors, 1200, -1075, &cfg).unwrap();
-    assert_eq!(outer_top_shifted.zone, SnapZone::Full);
-    let t1 = dwell.update(Some(outer_top_shifted), 1549, &cfg).unwrap();
-    assert_eq!(t1.zone, SnapZone::Full);
-
-    let t2 = dwell.update(Some(outer_top_shifted), 1550, &cfg).unwrap();
-    assert_eq!(t2.zone, SnapZone::Top);
-    assert_eq!(t2.target_rect, Rect::new(0, -1080, 1920, 516));
-    assert_eq!(
-        t2.zone.to_layout(),
-        Layout::new(None, Some(Vertical::Up))
-    );
-
-    // Staying hovered remains Top half
-    let t3 = dwell.update(Some(outer_top), 2000, &cfg).unwrap();
-    assert_eq!(t3.zone, SnapZone::Top);
-
-    // Brushing briefly into a corner resets the top-half timer back to Full
-    let top_left = hit_test_zone(&monitors, 40, -1076, &cfg).unwrap();
-    assert_eq!(top_left.zone, SnapZone::TopLeft);
-    assert_eq!(dwell.update(Some(top_left), 2020, &cfg).unwrap().zone, SnapZone::TopLeft);
-    assert_eq!(dwell.update(Some(outer_top), 2040, &cfg).unwrap().zone, SnapZone::Full);
-    assert_eq!(dwell.update(Some(outer_top), 2589, &cfg).unwrap().zone, SnapZone::Full);
-    assert_eq!(dwell.update(Some(outer_top), 2590, &cfg).unwrap().zone, SnapZone::Top);
-
-    // Leaving to interior and returning resets back to Full first
-    assert_eq!(dwell.update(None, 2650, &cfg), None);
-    let t4 = dwell.update(Some(outer_top), 2700, &cfg).unwrap();
-    assert_eq!(t4.zone, SnapZone::Full);
-
-    // 2. Shared top edge (monitor 0, below monitor 1): waits shared_edge_dwell_ms (180ms) for Full,
-    //    then top_half_dwell_ms (550ms) for Top half, and stays Top half without resetting!
-    let shared_top = hit_test_zone(&monitors, 960, 4, &cfg).unwrap();
-    assert_eq!(shared_top.monitor_idx, 0);
-    assert_eq!(shared_top.zone, SnapZone::Full);
-    assert!(shared_top.is_shared_edge);
-
-    dwell.reset();
-    assert_eq!(dwell.update(Some(shared_top), 3000, &cfg), None);
-    assert_eq!(dwell.update(Some(shared_top), 3179, &cfg), None);
-    let s_full = dwell.update(Some(shared_top), 3180, &cfg).unwrap();
-    assert_eq!(s_full.zone, SnapZone::Full);
-    assert_eq!(dwell.update(Some(shared_top), 3729, &cfg).unwrap().zone, SnapZone::Full);
-    let s_top = dwell.update(Some(shared_top), 3730, &cfg).unwrap();
-    assert_eq!(s_top.zone, SnapZone::Top);
-    assert_eq!(s_top.target_rect, Rect::new(0, 0, 1920, 516));
-    // Must stay Top on subsequent ticks without dropping back to pending
-    assert_eq!(dwell.update(Some(shared_top), 3800, &cfg).unwrap().zone, SnapZone::Top);
-
-    // 3. top_half_dwell_ms = 0 disables conversion
-    let no_top_cfg = ZoneConfig {
-        top_half_dwell_ms: 0,
-        ..cfg
-    };
-    dwell.reset();
-    assert_eq!(dwell.update(Some(outer_top), 4000, &no_top_cfg).unwrap().zone, SnapZone::Full);
-    assert_eq!(dwell.update(Some(outer_top), 9000, &no_top_cfg).unwrap().zone, SnapZone::Full);
+    let hit_full = hit_test_zone(&monitors, 960, 4, &cfg);
+    assert_eq!(dwell.update(hit_full, 0, &cfg).unwrap().zone, SnapZone::Full);
+    assert_eq!(dwell.update(hit_full, 5000, &cfg).unwrap().zone, SnapZone::Full);
 }
 
 #[test]

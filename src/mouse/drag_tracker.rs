@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::core::geometry::{same_size, Rect, Size, DEFAULT_TOLERANCE};
 use crate::core::monitor::MonitorRect;
 use crate::core::mouse_zones::{
-    exceeded_drag_threshold, hit_test_zone, restore_rect_under_cursor, SnapZone, ZoneConfig,
+    exceeded_drag_threshold, hit_test_zone, restore_rect_under_cursor, ZoneConfig,
     ZoneDwellTracker, ZoneHit,
 };
 use crate::win32::dpi::{dpi_for_window, enumerate_monitors, primary_monitor, rect_from_win32};
@@ -1481,8 +1481,6 @@ fn run_tracker_thread(
 }
 
 /// Pure WYSIWYG release resolver for mouse snapping:
-/// - If already previewing the top edge (`Full` or `Top`) on the same monitor,
-///   commits `last_emitted_hit` verbatim so release latency never flips `Full` -> `Top`.
 /// - If the cursor is on a shared inter-monitor edge and no preview was shown
 ///   (`last_emitted_hit.is_none()`), refuses to activate an unpreviewed shared-edge snap.
 /// - Otherwise evaluates outer-edge flicks cleanly against `dwell`.
@@ -1494,13 +1492,6 @@ fn resolve_release_hit(
     cfg: &ZoneConfig,
 ) -> Option<ZoneHit> {
     match (raw, last_emitted_hit) {
-        (Some(r), Some(prev))
-            if r.zone == SnapZone::Full
-                && prev.monitor_idx == r.monitor_idx
-                && matches!(prev.zone, SnapZone::Full | SnapZone::Top) =>
-        {
-            Some(prev)
-        }
         (Some(r), None) if r.is_shared_edge => None,
         _ => dwell.update(raw, now_ms, cfg),
     }
@@ -1656,31 +1647,17 @@ mod tests {
     }
 
     #[test]
-    fn resolve_release_hit_freezes_top_edge_full_across_delayed_movesizeend() {
-        let cfg = ZoneConfig::default(); // top_half_dwell_ms = 550
-        let mon = MonitorRect {
+    fn resolve_release_hit_respects_unpreviewed_shared_edge_and_outer_top_zones() {
+        use crate::core::mouse_zones::SnapZone;
+
+        let cfg = ZoneConfig::default();
+        let left_mon = MonitorRect {
             id: 1,
             bounds: Rect::new(0, 0, 1920, 1080),
             work_area: Rect::new(0, 0, 1920, 1040),
             scale_dpi: 96,
             primary: true,
         };
-        let raw_top = hit_test_zone(&[mon], 960, 2, &cfg);
-        assert_eq!(raw_top.map(|h| h.zone), Some(SnapZone::Full));
-
-        let mut dwell = ZoneDwellTracker::new();
-        let at_0 = dwell.update(raw_top, 0, &cfg);
-        let at_500 = dwell.update(raw_top, 500, &cfg);
-        assert_eq!(at_0.map(|h| h.zone), Some(SnapZone::Full));
-        assert_eq!(at_500.map(|h| h.zone), Some(SnapZone::Full));
-
-        // User releases mouse at 500ms while seeing Full; MOVESIZEEND arrives at 600ms (past 550ms).
-        // WYSIWYG release MUST still commit Full, not flip to Top.
-        let committed = resolve_release_hit(raw_top, at_500, &mut dwell, 600, &cfg);
-        assert_eq!(committed.map(|h| h.zone), Some(SnapZone::Full));
-
-        // Unpreviewed shared-edge release must NOT snap if last_emitted_hit was None.
-        let left_mon = mon;
         let right_mon = MonitorRect {
             id: 2,
             bounds: Rect::new(1920, 0, 1920, 1080),
@@ -1688,11 +1665,26 @@ mod tests {
             scale_dpi: 96,
             primary: false,
         };
+
+        // Top center third -> Full immediately (no timer); flanking top bands -> Top half immediately.
+        let mut dwell = ZoneDwellTracker::new();
+        let raw_full = hit_test_zone(&[left_mon], 960, 2, &cfg);
+        assert_eq!(
+            resolve_release_hit(raw_full, raw_full, &mut dwell, 50, &cfg).map(|h| h.zone),
+            Some(SnapZone::Full)
+        );
+        let raw_top_left_band = hit_test_zone(&[left_mon], 300, 2, &cfg);
+        assert_eq!(
+            resolve_release_hit(raw_top_left_band, raw_top_left_band, &mut dwell, 50, &cfg)
+                .map(|h| h.zone),
+            Some(SnapZone::Top)
+        );
+
+        // Unpreviewed shared-edge release must NOT snap if last_emitted_hit was None.
         let raw_shared = hit_test_zone(&[left_mon, right_mon], 1919, 500, &cfg);
         assert!(raw_shared.is_some_and(|h| h.is_shared_edge));
         let mut dwell2 = ZoneDwellTracker::new();
         let _ = dwell2.update(raw_shared, 0, &cfg);
-        // Even if MOVESIZEEND arrives after shared_edge_dwell_ms, no preview was shown -> None.
         assert_eq!(resolve_release_hit(raw_shared, None, &mut dwell2, 300, &cfg), None);
     }
 }

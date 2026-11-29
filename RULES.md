@@ -94,8 +94,8 @@ Dragging a resizable window to the edges or corners of a monitor work area previ
 
 | Cursor target | Result |
 | --- | --- |
-| Top edge (middle, quick release) | Full (maximize within work area) |
-| Top edge (middle, hover ~550 ms) | Top half (preview smoothly shifts from Full to Top half, matching Ubuntu Tiling Assistant) |
+| Top edge (center third) | Full (maximize within work area) |
+| Top edge (left or right side between corner and center third) | Top half |
 | Left edge (middle) | Left half |
 | Right edge (middle) | Right half |
 | Bottom edge (middle) | Bottom half |

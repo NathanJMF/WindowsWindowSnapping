@@ -472,7 +472,6 @@ mod tests {
             monitor_idx: 0,
             zone: SnapZone::Bottom,
             target_rect: bottom_rect,
-            work_area: mon.work_area,
             is_shared_edge: false,
         };
 
@@ -508,7 +507,6 @@ mod tests {
             monitor_idx: 0,
             zone: SnapZone::Full,
             target_rect: full_rect,
-            work_area: mon.work_area,
             is_shared_edge: false,
         };
 
@@ -543,7 +541,6 @@ mod tests {
             monitor_idx: 0,
             zone: SnapZone::Right,
             target_rect: SnapZone::Right.target_rect(mon.work_area),
-            work_area: mon.work_area,
             is_shared_edge: false,
         };
 
@@ -572,7 +569,6 @@ mod tests {
             monitor_idx: 0,
             zone: SnapZone::TopLeft,
             target_rect: SnapZone::TopLeft.target_rect(mon.work_area),
-            work_area: mon.work_area,
             is_shared_edge: false,
         };
 

@@ -2,9 +2,9 @@
 //!
 //! Uses documented Win32/GDI/DWM APIs:
 //! - [`drag_tracker`]: `SetWinEventHook` interactive drag tracking, DPI-aware
-//!   move-vs-resize classification, perimeter hit-testing (top=Full on quick drop
-//!   or Top half on hover, left/right/bottom=halves, 4 corners=quarters) with
-//!   shared-edge dwell, untile-on-drag-out, and optional `WH_MOUSE_LL`
+//!   move-vs-resize classification, perimeter hit-testing (top center third=Full,
+//!   flanking top thirds=Top half, left/right/bottom=halves, 4 corners=quarters)
+//!   with shared-edge dwell, untile-on-drag-out, and optional `WH_MOUSE_LL`
 //!   drag-from-maximize.
 //! - [`preview`]: Translucent, click-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT |
 //!   WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`) rounded-rectangle snap preview overlay
