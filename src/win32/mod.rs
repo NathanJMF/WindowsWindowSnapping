@@ -22,7 +22,8 @@ pub use elevation::{
 pub use keyboard::{KeyboardHook, SnapCommand};
 pub use settings::{
     default_backup_path, has_saved_backup, read_current_snap_settings, restore_saved_settings,
-    SavedRegSz, SavedSettings, SettingsGuard, SnapSettingsSnapshot, EXPLORER_ADVANCED_DWORD_VALUES,
+    SavedRegSz, SavedSettings, SettingsGuard, SnapSettingsSnapshot, DEFAULT_FULL_DISABLE_SNAP,
+    EXPLORER_ADVANCED_DWORD_VALUES,
 };
 pub use window::{
     compensate_for_insets, compute_insets, foreground_window, frame_insets, is_cloaked,

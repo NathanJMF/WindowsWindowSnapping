@@ -33,6 +33,12 @@ const EXPLORER_ADVANCED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\
 const CONTROL_PANEL_DESKTOP_KEY: &str = r"Control Panel\Desktop";
 const WINDOW_ARRANGEMENT_VALUE: &str = "WindowArrangementActive";
 
+/// Default mode for [`SettingsGuard::apply`]: disable `SPI_SETWINARRANGING`
+/// alongside `SPI_SETDOCKMOVING`, `SPI_SETSNAPSIZING`, and Explorer Advanced
+/// Snap keys so Windows 11 Snap Assist, Snap Bar, and Snap Layouts flyouts are
+/// guaranteed disabled live without restarting Explorer.
+pub const DEFAULT_FULL_DISABLE_SNAP: bool = true;
+
 /// Explorer Advanced DWORD values disabled in default and full modes.
 pub const EXPLORER_ADVANCED_DWORD_VALUES: &[&str] = &[
     "EnableSnapBar",
@@ -690,6 +696,12 @@ pub struct SettingsGuard {
 }
 
 impl SettingsGuard {
+    /// Applies the recommended default snap-disable settings
+    /// ([`DEFAULT_FULL_DISABLE_SNAP`] = `true`).
+    pub fn apply_default() -> Result<Self, String> {
+        Self::apply(DEFAULT_FULL_DISABLE_SNAP)
+    }
+
     /// Persists current settings (without overwriting any existing crash backup)
     /// and disables Windows native snapping.
     pub fn apply(full_disable_snap: bool) -> Result<Self, String> {
