@@ -28,13 +28,23 @@ use crate::win32::dpi::dpi_for_window;
 use crate::win32::window::{place_window, PlacementResult};
 
 /// Combined configuration for [`MouseController`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MouseConfig {
     pub zones: ZoneConfig,
     /// Enable custom `WH_MOUSE_LL` + `WM_NCHITTEST(HTCAPTION)` drag-from-maximize
-    /// when `full_disable_snap` (`WindowArrangementActive=0`) is active.
+    /// when `full_disable_snap` (`WindowArrangementActive=0`, the default) is active.
     pub enable_drag_from_maximize: bool,
     pub preview_style: PreviewStyle,
+}
+
+impl Default for MouseConfig {
+    fn default() -> Self {
+        Self {
+            zones: ZoneConfig::default(),
+            enable_drag_from_maximize: true,
+            preview_style: PreviewStyle::default(),
+        }
+    }
 }
 
 /// Request emitted when the user drops a dragged window inside an active snap zone.
@@ -238,7 +248,7 @@ impl MouseController {
         handler: H,
     ) -> Result<Self, String> {
         let untiled_store = Arc::new(UntiledStore::new());
-        let preview = PreviewOverlay::new(config.preview_style)?;
+        let preview = PreviewOverlay::new_with_tracer(config.preview_style, Arc::clone(&tracer))?;
         let (drag_tx, drag_rx) = mpsc::channel::<DragEvent>();
 
         let tracker_cfg = DragTrackerConfig {

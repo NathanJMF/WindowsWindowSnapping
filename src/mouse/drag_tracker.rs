@@ -74,13 +74,22 @@ const WM_WINEVENT_WAKE: u32 = WM_APP + 0x54;
 static WATCHING_MAX_DRAG: AtomicBool = AtomicBool::new(false);
 
 /// Configuration for [`DragTracker`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DragTrackerConfig {
     pub zones: ZoneConfig,
     /// Enable custom `WH_MOUSE_LL` + `WM_NCHITTEST(HTCAPTION)` drag-from-maximize
-    /// when `WindowArrangementActive=0` (`full_disable_snap`) disables Windows'
-    /// native drag-from-maximize.
+    /// when `WindowArrangementActive=0` (`full_disable_snap`, the default) disables
+    /// Windows' native drag-from-maximize.
     pub enable_drag_from_maximize: bool,
+}
+
+impl Default for DragTrackerConfig {
+    fn default() -> Self {
+        Self {
+            zones: ZoneConfig::default(),
+            enable_drag_from_maximize: true,
+        }
+    }
 }
 
 /// Thread-safe per-window store of saved floating (`untiled_rect`) geometries
@@ -172,16 +181,26 @@ pub struct MoveResizeClassifier {
     /// that could not be re-anchored via `WM_NCHITTEST(HTCAPTION)`) is never
     /// misclassified as a manual user resize.
     snapback_size: Option<Size>,
+    /// True while the window is still maximized after starting a drag while
+    /// maximized (e.g. under `--keep-win-arranging`). When Windows natively
+    /// unmaximizes the window mid-drag (`true -> false`), the restored size is
+    /// adopted as `expected_size` and classified as `DragKind::Move`.
+    was_maximized: bool,
     last_dpi: u32,
     kind: DragKind,
 }
 
 impl MoveResizeClassifier {
     pub fn new(initial_rect: Rect, initial_dpi: u32) -> Self {
+        Self::with_maximized(initial_rect, initial_dpi, false)
+    }
+
+    pub fn with_maximized(initial_rect: Rect, initial_dpi: u32, started_maximized: bool) -> Self {
         Self {
             initial_rect,
             expected_size: initial_rect.size(),
             snapback_size: None,
+            was_maximized: started_maximized,
             last_dpi: initial_dpi,
             kind: DragKind::Pending,
         }
@@ -206,8 +225,33 @@ impl MoveResizeClassifier {
 
     /// Feeds the latest window rectangle and DPI, returning the updated [`DragKind`].
     pub fn observe(&mut self, current_rect: Rect, current_dpi: u32) -> DragKind {
+        self.observe_with_maximized(current_rect, current_dpi, self.was_maximized)
+    }
+
+    /// Feeds the latest window rectangle, DPI, and live maximized state,
+    /// returning the updated [`DragKind`].
+    pub fn observe_with_maximized(
+        &mut self,
+        current_rect: Rect,
+        current_dpi: u32,
+        is_currently_maximized: bool,
+    ) -> DragKind {
         if self.kind == DragKind::Resize {
             return DragKind::Resize;
+        }
+
+        // Native Windows drag-from-maximize (`WindowArrangementActive=1`) starts
+        // MOVESIZESTART while maximized and unmaximizes the window ~20-40ms later.
+        // Adopt the restored dimensions as a Move instead of misclassifying as Resize.
+        if self.was_maximized && !is_currently_maximized {
+            self.was_maximized = false;
+            self.snapback_size = Some(self.expected_size);
+            self.expected_size = current_rect.size();
+            if current_dpi != 0 {
+                self.last_dpi = current_dpi;
+            }
+            self.kind = DragKind::Move;
+            return self.kind;
         }
 
         // Cross-monitor DPI transitions trigger WM_DPICHANGED which rescales
@@ -677,6 +721,7 @@ impl TrackerRuntime {
         let cursor = cursor_pos().unwrap_or((vis.x + vis.width / 2, vis.y + 12));
         let dpi = dpi_for_window(hwnd);
         let monitors = enumerate_monitors();
+        let started_maximized = is_maximized(hwnd);
 
         // Check if this MOVESIZESTART immediately followed our drag-from-maximize restore.
         let mut preserved_untiled = None;
@@ -686,6 +731,21 @@ impl TrackerRuntime {
                 preserved_untiled = Some(handoff.untiled_rect);
                 untiled_already = true;
             }
+        }
+
+        // If the drag began while maximized (e.g. under `--keep-win-arranging`),
+        // preserve the window's normal floating rect so dropping into a snap zone
+        // never records the maximized full-screen bounds as `untiled_rect`.
+        if started_maximized && preserved_untiled.is_none() {
+            let work_area = crate::win32::dpi::monitor_for_window(hwnd)
+                .map(|m| m.work_area)
+                .unwrap_or(vis);
+            preserved_untiled = Some(
+                self.untiled_store
+                    .take(hwnd)
+                    .unwrap_or_else(|| fallback_normal_rect(hwnd, work_area)),
+            );
+            untiled_already = true;
         }
 
         // Check if this window is currently tracked as tiled/snapped for untile-on-drag-out.
@@ -724,7 +784,7 @@ impl TrackerRuntime {
             initial_visible_rect: vis,
             start_cursor: cursor,
             grab_offset,
-            classifier: MoveResizeClassifier::new(raw, dpi),
+            classifier: MoveResizeClassifier::with_maximized(raw, dpi, started_maximized),
             resize_emitted: false,
             untile_candidate,
             preserved_untiled_rect: preserved_untiled,
@@ -828,7 +888,10 @@ impl TrackerRuntime {
 
             if let Some(cur_raw) = raw_rect(hwnd) {
                 let cur_dpi = dpi_for_window(hwnd);
-                let kind = active.classifier.observe(cur_raw, cur_dpi);
+                let cur_max = is_maximized(hwnd);
+                let kind = active
+                    .classifier
+                    .observe_with_maximized(cur_raw, cur_dpi, cur_max);
                 if kind == DragKind::Resize && !active.resize_emitted {
                     active.resize_emitted = true;
                     active.untile_candidate = None;
@@ -1038,7 +1101,10 @@ impl TrackerRuntime {
         // the last LOCATIONCHANGE is still classified accurately.
         if let Some(cur_raw) = raw_rect(hwnd) {
             let cur_dpi = dpi_for_window(hwnd);
-            finished.classifier.observe(cur_raw, cur_dpi);
+            let cur_max = is_maximized(hwnd);
+            finished
+                .classifier
+                .observe_with_maximized(cur_raw, cur_dpi, cur_max);
         }
 
         let is_move = finished.classifier.kind() == DragKind::Move;
@@ -1117,7 +1183,12 @@ impl TrackerRuntime {
         }
 
         // Only engage when the click actually hits the window's titlebar caption.
-        if nchittest_safe(hwnd, x, y) != Some(HTCAPTION as isize) {
+        // Also check `raw_hwnd` for WinUI 3 / XAML Island child titlebars
+        // (e.g. Store Notepad, Windows 11 File Explorer) where the child input
+        // bridge sits over the top bar.
+        let is_caption = nchittest_safe(hwnd, x, y) == Some(HTCAPTION as isize)
+            || (raw_hwnd != hwnd && nchittest_safe(raw_hwnd, x, y) == Some(HTCAPTION as isize));
+        if !is_caption {
             return;
         }
         // Guard against a quick click where LBUTTON was already released before
@@ -1175,9 +1246,15 @@ impl TrackerRuntime {
             .untiled_store
             .take(cand.hwnd)
             .unwrap_or_else(|| fallback_normal_rect(cand.hwnd, cand.work_area));
+        // Keep vertical grab offset comfortably inside the restored titlebar
+        // (>= 14 logical px from top) so clicking near y=0 on a maximized window
+        // never lands on the restored window's top resize border (HTTOP).
+        let min_caption_y = (((14i64 * cand.dpi.max(96) as i64) + 48) / 96) as i32;
+        let max_caption_y = (untiled_rect.height / 4).max(min_caption_y).max(1);
+        let raw_grab_y = cand.start_cursor.1 - cand.maximized_rect.y;
         let grab_offset = (
             cand.start_cursor.0 - cand.maximized_rect.x,
-            cand.start_cursor.1 - cand.maximized_rect.y,
+            raw_grab_y.clamp(min_caption_y, max_caption_y),
         );
         let restored = restore_rect_under_cursor(
             (x, y),
@@ -1186,7 +1263,20 @@ impl TrackerRuntime {
             Some(grab_offset),
         );
 
-        // Unmaximize cleanly without native DWM zoom flash, placing directly under cursor.
+        // Cancel any leftover capture from the initial titlebar click, then
+        // unmaximize cleanly without native DWM zoom flash directly under cursor.
+        let mut ignored: usize = 0;
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                cand.hwnd,
+                WM_CANCELMODE,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                NCHITTEST_TIMEOUT_MS,
+                Some(&mut ignored),
+            );
+        }
         {
             let _guard = TransitionGuard::new(cand.hwnd);
             let mut wp = WINDOWPLACEMENT {
@@ -1442,6 +1532,34 @@ mod tests {
         // Any unrelated size change is still classified as Resize.
         assert_eq!(
             clf.observe(Rect::new(55, 25, 700, 500), 96),
+            DragKind::Resize
+        );
+    }
+
+    #[test]
+    fn classifier_tolerates_native_unmaximize_on_drag_from_maximized() {
+        let maximized = Rect::new(0, 0, 1920, 1034);
+        let mut clf = MoveResizeClassifier::with_maximized(maximized, 96, true);
+        assert_eq!(clf.kind(), DragKind::Pending);
+
+        // Windows natively unmaximizes Notepad 29ms into the drag (1920x1034 -> 758x514).
+        assert_eq!(
+            clf.observe_with_maximized(Rect::new(340, 22, 758, 514), 96, false),
+            DragKind::Move
+        );
+        // Continuing the move drag at the restored size stays Move.
+        assert_eq!(
+            clf.observe_with_maximized(Rect::new(1200, 140, 758, 514), 96, false),
+            DragKind::Move
+        );
+        // An in-flight stale maximized frame is still tolerated as Move.
+        assert_eq!(
+            clf.observe_with_maximized(Rect::new(0, 0, 1920, 1034), 96, false),
+            DragKind::Move
+        );
+        // An unrelated manual size change afterward still classifies as Resize.
+        assert_eq!(
+            clf.observe_with_maximized(Rect::new(1200, 140, 620, 480), 96, false),
             DragKind::Resize
         );
     }

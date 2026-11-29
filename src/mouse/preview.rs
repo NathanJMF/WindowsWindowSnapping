@@ -12,33 +12,35 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use serde_json::json;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
-    HGDIOBJ,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    PeekMessageW, PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, UnregisterClassW, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindowVisible,
+    KillTimer, PeekMessageW, PostThreadMessageW, RegisterClassExW, SetTimer, SetWindowPos,
+    ShowWindow, TranslateMessage, UnregisterClassW, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
     HTTRANSPARENT, HWND_TOP, MA_NOACTIVATE, MSG, PM_NOREMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_APP,
-    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_MOUSEACTIVATE,
+    WM_NCHITTEST, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::core::geometry::{ease_out_cubic, interpolate_rect, Rect};
+use crate::core::trace::Tracer;
 use crate::win32::dpi::DEFAULT_DPI;
 use crate::win32::window::is_valid_window;
 
@@ -76,10 +78,10 @@ impl Default for PreviewStyle {
     fn default() -> Self {
         Self {
             accent_rgb: None,
-            fill_alpha: 60,
-            border_alpha: 196,
+            fill_alpha: 96,
+            border_alpha: 240,
             corner_radius_px: 10.0,
-            border_width_px: 2.0,
+            border_width_px: 2.5,
             inset_px: 6,
             enter_duration_ms: 140.0,
             switch_duration_ms: 130.0,
@@ -92,7 +94,10 @@ impl Default for PreviewStyle {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PreviewRenderParams {
     pub fill_rgba: (u8, u8, u8, u8),
+    /// Saturated outer accent stroke (high contrast on light/white windows).
     pub border_rgba: (u8, u8, u8, u8),
+    /// Luminous inner rim (high contrast on dark themes and Win11 blue Bloom wallpaper).
+    pub inner_rim_rgba: (u8, u8, u8, u8),
     pub corner_radius: f32,
     pub border_width: f32,
 }
@@ -100,22 +105,24 @@ pub struct PreviewRenderParams {
 impl PreviewRenderParams {
     pub fn from_style(style: &PreviewStyle, accent: (u8, u8, u8), dpi: u32) -> Self {
         let scale = scale_for_dpi(dpi) as f32;
-        // Blend fill slightly toward light neutral so the preview stays crisp on
-        // both pitch-black dark mode themes and bright white windows.
-        let fill_r = ((accent.0 as u16 * 3 + 255) / 4) as u8;
-        let fill_g = ((accent.1 as u16 * 3 + 255) / 4) as u8;
-        let fill_b = ((accent.2 as u16 * 3 + 255) / 4) as u8;
+        // Frosted light-tinted accent fill (~50% toward white) so the translucent
+        // zone stands out unmistakably on dark themes, blue Win11 Bloom wallpaper,
+        // and pure white app windows alike.
+        let fill_r = ((accent.0 as u16 + 255) / 2) as u8;
+        let fill_g = ((accent.1 as u16 + 255) / 2) as u8;
+        let fill_b = ((accent.2 as u16 + 255) / 2) as u8;
 
-        // Brighten border subtly so the outline reads crisply like Win11/Ubuntu.
-        let border_r = ((accent.0 as u16 * 4 + 255) / 5) as u8;
-        let border_g = ((accent.1 as u16 * 4 + 255) / 5) as u8;
-        let border_b = ((accent.2 as u16 * 4 + 255) / 5) as u8;
+        // Crisp luminous inner rim (~75% white + 25% accent) for dark/blue backgrounds.
+        let rim_r = ((accent.0 as u16 + 255 * 3) / 4) as u8;
+        let rim_g = ((accent.1 as u16 + 255 * 3) / 4) as u8;
+        let rim_b = ((accent.2 as u16 + 255 * 3) / 4) as u8;
 
         Self {
             fill_rgba: (fill_r, fill_g, fill_b, style.fill_alpha),
-            border_rgba: (border_r, border_g, border_b, style.border_alpha),
+            border_rgba: (accent.0, accent.1, accent.2, style.border_alpha),
+            inner_rim_rgba: (rim_r, rim_g, rim_b, style.border_alpha),
             corner_radius: (style.corner_radius_px * scale).max(2.0),
-            border_width: (style.border_width_px * scale).max(1.0),
+            border_width: (style.border_width_px * scale).max(2.0),
         }
     }
 }
@@ -162,23 +169,35 @@ pub fn premultiply_bgra(r: u8, g: u8, b: u8, a: u8) -> u32 {
 #[inline]
 fn composite_premul_pixel(
     fill_rgba: (u8, u8, u8, u8),
-    border_rgba: (u8, u8, u8, u8),
+    outer_border_rgba: (u8, u8, u8, u8),
+    inner_rim_rgba: (u8, u8, u8, u8),
     inner_cov: f32,
-    border_cov: f32,
+    outer_border_cov: f32,
+    inner_rim_cov: f32,
 ) -> u32 {
-    if inner_cov <= 0.0 && border_cov <= 0.0 {
+    if inner_cov <= 0.0 && outer_border_cov <= 0.0 && inner_rim_cov <= 0.0 {
         return 0;
     }
     let fa = (fill_rgba.3 as f32 / 255.0) * inner_cov;
-    let ba = (border_rgba.3 as f32 / 255.0) * border_cov;
+    let oa = (outer_border_rgba.3 as f32 / 255.0) * outer_border_cov;
+    let ra = (inner_rim_rgba.3 as f32 / 255.0) * inner_rim_cov;
 
-    let out_a = (fa + ba).clamp(0.0, 1.0);
+    let out_a = (fa + oa + ra).clamp(0.0, 1.0);
     if out_a <= 0.0 {
         return 0;
     }
-    let out_r = (fill_rgba.0 as f32 * fa + border_rgba.0 as f32 * ba).clamp(0.0, 255.0);
-    let out_g = (fill_rgba.1 as f32 * fa + border_rgba.1 as f32 * ba).clamp(0.0, 255.0);
-    let out_b = (fill_rgba.2 as f32 * fa + border_rgba.2 as f32 * ba).clamp(0.0, 255.0);
+    let out_r = (fill_rgba.0 as f32 * fa
+        + outer_border_rgba.0 as f32 * oa
+        + inner_rim_rgba.0 as f32 * ra)
+        .clamp(0.0, 255.0);
+    let out_g = (fill_rgba.1 as f32 * fa
+        + outer_border_rgba.1 as f32 * oa
+        + inner_rim_rgba.1 as f32 * ra)
+        .clamp(0.0, 255.0);
+    let out_b = (fill_rgba.2 as f32 * fa
+        + outer_border_rgba.2 as f32 * oa
+        + inner_rim_rgba.2 as f32 * ra)
+        .clamp(0.0, 255.0);
 
     let a_u8 = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
     // Clamp premultiplied channels to <= alpha so UpdateLayeredWindow never overflows.
@@ -189,8 +208,8 @@ fn composite_premul_pixel(
     ((a_u8 as u32) << 24) | ((r_u8 as u32) << 16) | ((g_u8 as u32) << 8) | (b_u8 as u32)
 }
 
-/// Renders an anti-aliased rounded rectangle with translucent fill and crisp
-/// accent border into a top-down premultiplied BGRA pixel buffer.
+/// Renders an anti-aliased rounded rectangle with translucent fill and dual-contrast
+/// accent + luminous border into a top-down premultiplied BGRA pixel buffer.
 ///
 /// Uses a fast interior `slice::fill` path for uniform interior spans and an
 /// analytical rounded-box SDF along the edges and corners, keeping 4K frame
@@ -214,6 +233,7 @@ pub fn render_rounded_rect_bgra(
     let max_r = hx.min(hy).max(0.5);
     let r = params.corner_radius.clamp(0.5, max_r);
     let bw = params.border_width.clamp(0.5, max_r);
+    let outer_w = (bw * 0.5).max(1.0).min(bw);
     let bx = (hx - r).max(0.0);
     let by = (hy - r).max(0.0);
 
@@ -243,9 +263,18 @@ pub fn render_rounded_rect_bgra(
         if outer_cov <= 0.0 {
             return 0;
         }
+        let mid_cov = (0.5 - (sdf + outer_w)).clamp(0.0, 1.0);
         let inner_cov = (0.5 - (sdf + bw)).clamp(0.0, 1.0);
-        let border_cov = (outer_cov - inner_cov).max(0.0);
-        composite_premul_pixel(params.fill_rgba, params.border_rgba, inner_cov, border_cov)
+        let outer_border_cov = (outer_cov - mid_cov).max(0.0);
+        let inner_rim_cov = (mid_cov - inner_cov).max(0.0);
+        composite_premul_pixel(
+            params.fill_rgba,
+            params.border_rgba,
+            params.inner_rim_rgba,
+            inner_cov,
+            outer_border_cov,
+            inner_rim_cov,
+        )
     };
 
     for y in 0..h {
@@ -335,7 +364,8 @@ impl PreviewAnimator {
         let visual_target = inset_rect(zone_rect, visual_margin, 24);
 
         if !self.visible {
-            // Enter from a subtle inset so the overlay blooms smoothly into the zone.
+            // Enter from a subtle inset and non-zero initial opacity so frame 0
+            // immediately presents a visible layered surface in DWM.
             let bloom_inset = scale_i32(14, self.dpi);
             self.from_rect = inset_rect(visual_target, bloom_inset, 24);
             self.current_rect = self.from_rect;
@@ -343,8 +373,8 @@ impl PreviewAnimator {
             self.rect_elapsed_ms = 0.0;
             self.rect_duration_ms = style.enter_duration_ms.max(1.0);
 
-            self.from_opacity = 0.0;
-            self.current_opacity = 0.0;
+            self.from_opacity = 0.25;
+            self.current_opacity = 0.25;
             self.target_opacity = 1.0;
             self.opacity_elapsed_ms = 0.0;
             self.opacity_duration_ms = style.enter_duration_ms.max(1.0);
@@ -476,7 +506,14 @@ impl LayeredSurface {
         let w = width.max(1);
         let h = height.max(1);
         unsafe {
-            let hdc = CreateCompatibleDC(HDC::default());
+            let screen_dc = GetDC(HWND::default());
+            let hdc = if !screen_dc.is_invalid() {
+                let dc = CreateCompatibleDC(screen_dc);
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+                dc
+            } else {
+                CreateCompatibleDC(HDC::default())
+            };
             if hdc.0.is_null() {
                 return None;
             }
@@ -561,31 +598,44 @@ enum PreviewCommand {
 pub struct PreviewOverlay {
     tx: mpsc::Sender<PreviewCommand>,
     thread_id: u32,
+    hwnd: isize,
     join: Option<JoinHandle<()>>,
 }
 
 impl PreviewOverlay {
     /// Spawns the preview overlay window on a dedicated Win32 message-loop thread.
     pub fn new(style: PreviewStyle) -> Result<Self, String> {
+        Self::new_with_tracer(style, Arc::new(Tracer::disabled()))
+    }
+
+    /// Spawns the preview overlay window with optional structured trace logging.
+    pub fn new_with_tracer(style: PreviewStyle, tracer: Arc<Tracer>) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel::<PreviewCommand>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, isize), String>>();
 
         let join = thread::Builder::new()
             .name("wws-snap-preview".to_string())
             .spawn(move || {
-                run_preview_thread(style, rx, ready_tx);
+                run_preview_thread(style, tracer, rx, ready_tx);
             })
             .map_err(|e| format!("failed to spawn preview overlay thread: {e}"))?;
 
-        let thread_id = ready_rx
+        let (thread_id, hwnd) = ready_rx
             .recv()
             .map_err(|_| "preview overlay thread exited before initialization".to_string())??;
 
         Ok(Self {
             tx,
             thread_id,
+            hwnd,
             join: Some(join),
         })
+    }
+
+    /// Returns the underlying overlay window handle (useful for diagnostics and tests).
+    #[inline]
+    pub fn hwnd(&self) -> HWND {
+        HWND(self.hwnd as *mut c_void)
     }
 
     /// Shows or smoothly transitions the preview overlay to `target_rect`,
@@ -659,6 +709,7 @@ struct OverlayRuntime {
     hwnd: HWND,
     style: PreviewStyle,
     accent: (u8, u8, u8),
+    tracer: Arc<Tracer>,
     animator: PreviewAnimator,
     dragged_hwnd: HWND,
     surface: Option<LayeredSurface>,
@@ -669,12 +720,13 @@ struct OverlayRuntime {
 }
 
 impl OverlayRuntime {
-    fn new(hwnd: HWND, style: PreviewStyle) -> Self {
+    fn new(hwnd: HWND, style: PreviewStyle, tracer: Arc<Tracer>) -> Self {
         let accent = style.accent_rgb.unwrap_or_else(query_system_accent_rgb);
         Self {
             hwnd,
             style,
             accent,
+            tracer,
             animator: PreviewAnimator::new(),
             dragged_hwnd: HWND::default(),
             surface: None,
@@ -821,8 +873,9 @@ impl OverlayRuntime {
         };
         let src = POINT { x: 0, y: 0 };
 
-        unsafe {
-            let _ = UpdateLayeredWindow(
+        let was_shown = self.window_shown;
+        let ulw_res = unsafe {
+            UpdateLayeredWindow(
                 self.hwnd,
                 HDC::default(),
                 Some(&dst),
@@ -832,51 +885,68 @@ impl OverlayRuntime {
                 windows::Win32::Foundation::COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
-        }
+            )
+        };
 
         // Place immediately beneath the dragged window without activating or stealing focus.
-        self.position_below_dragged();
+        let swp_ok = self.position_below_dragged();
+
+        if self.tracer.is_enabled() && (!was_shown || ulw_res.is_err() || !swp_ok) {
+            let visible_now = unsafe { IsWindowVisible(self.hwnd).as_bool() };
+            self.tracer.trace(
+                "mouse-preview-present",
+                json!({
+                    "hwnd": self.hwnd.0 as isize,
+                    "dragged": self.dragged_hwnd.0 as isize,
+                    "rect": frame.rect,
+                    "alpha": alpha,
+                    "accent": [self.accent.0, self.accent.1, self.accent.2],
+                    "ulw_ok": ulw_res.is_ok(),
+                    "ulw_err": ulw_res.err().map(|e| e.to_string()),
+                    "swp_ok": swp_ok,
+                    "visible": visible_now,
+                }),
+            );
+        }
 
         if frame.settled {
             self.stop_timer();
         }
     }
 
-    fn position_below_dragged(&mut self) {
-        let base_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-        let flags = if !self.window_shown {
-            base_flags | SWP_SHOWWINDOW
-        } else {
-            base_flags
-        };
+    fn position_below_dragged(&mut self) -> bool {
+        if !self.window_shown {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
 
+        let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         let ok = if is_valid_window(self.dragged_hwnd) {
-            unsafe { SetWindowPos(self.hwnd, self.dragged_hwnd, 0, 0, 0, 0, flags) }.is_ok()
+            unsafe { SetWindowPos(self.hwnd, self.dragged_hwnd, 0, 0, 0, 0, z_flags) }.is_ok()
         } else {
             false
         };
 
-        if !ok {
-            // Fallback (e.g. dragged window is elevated and we are non-elevated):
-            // show without stealing focus.
-            let fb_flags = if !self.window_shown {
-                flags | SWP_NOZORDER
-            } else {
-                base_flags | SWP_NOZORDER
-            };
-            unsafe {
-                let _ = SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, fb_flags);
-            }
-        }
+        let positioned = if ok {
+            true
+        } else {
+            // Fallback (e.g. dragged window is elevated/UWP in another Z-band):
+            // bring overlay to the top of normal windows WITHOUT SWP_NOZORDER
+            // and WITHOUT activating so it is never buried behind background windows.
+            unsafe { SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, z_flags) }.is_ok()
+        };
+
         self.window_shown = true;
+        positioned
     }
 }
 
 fn run_preview_thread(
     style: PreviewStyle,
+    tracer: Arc<Tracer>,
     rx: mpsc::Receiver<PreviewCommand>,
-    ready_tx: mpsc::Sender<Result<u32, String>>,
+    ready_tx: mpsc::Sender<Result<(u32, isize), String>>,
 ) {
     let tid = unsafe { GetCurrentThreadId() };
 
@@ -938,9 +1008,9 @@ fn run_preview_thread(
         }
     };
 
-    let _ = ready_tx.send(Ok(tid));
+    let _ = ready_tx.send(Ok((tid, hwnd.0 as isize)));
 
-    let mut runtime = OverlayRuntime::new(hwnd, style);
+    let mut runtime = OverlayRuntime::new(hwnd, style, tracer);
     let mut msg = MSG::default();
     loop {
         let ret = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
@@ -1004,10 +1074,11 @@ mod tests {
         let h = 80u32;
         let mut buf = vec![0u32; (w * h) as usize];
         let params = PreviewRenderParams {
-            fill_rgba: (60, 140, 220, 64),
-            border_rgba: (100, 180, 255, 200),
+            fill_rgba: (128, 183, 226, 96),
+            border_rgba: (0, 120, 215, 240),
+            inner_rim_rgba: (191, 221, 245, 240),
             corner_radius: 12.0,
-            border_width: 2.0,
+            border_width: 2.5,
         };
 
         render_rounded_rect_bgra(&mut buf, w, h, &params);
@@ -1020,13 +1091,13 @@ mod tests {
 
         // Center pixel must equal exact premultiplied fill color.
         let center = buf[(h as usize / 2) * w as usize + (w as usize / 2)];
-        assert_eq!(center, premultiply_bgra(60, 140, 220, 64));
+        assert_eq!(center, premultiply_bgra(128, 183, 226, 96));
 
         // Top middle edge (x = 60, y = 0) must have border alpha > fill alpha.
         let top_edge_alpha = (buf[60] >> 24) & 0xFF;
         assert!(
-            top_edge_alpha > 64,
-            "expected border alpha > 64, got {top_edge_alpha}"
+            top_edge_alpha > 96,
+            "expected border alpha > 96, got {top_edge_alpha}"
         );
 
         // Every pixel must satisfy premultiplied alpha invariant: r,g,b <= a.
@@ -1081,5 +1152,40 @@ mod tests {
         assert!(!end_fade.visible);
         assert_eq!(end_fade.opacity, 0.0);
         assert!(end_fade.settled);
+    }
+
+    #[test]
+    fn preview_overlay_shows_nonempty_layered_window_without_activating() {
+        use std::time::Duration;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GetWindowRect, GWL_EXSTYLE};
+
+        let style = PreviewStyle::default();
+        let overlay = PreviewOverlay::new(style).expect("PreviewOverlay::new");
+        let hwnd = overlay.hwnd();
+        assert!(!hwnd.0.is_null());
+
+        let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        assert_ne!(ex & WS_EX_LAYERED.0, 0);
+        assert_ne!(ex & WS_EX_TRANSPARENT.0, 0);
+        assert_ne!(ex & WS_EX_NOACTIVATE.0, 0);
+        assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0);
+
+        let target = Rect::new(960, 0, 960, 1040);
+        overlay.show_zone(target, HWND::default(), 96);
+        std::thread::sleep(Duration::from_millis(220));
+
+        assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut r) }.expect("GetWindowRect");
+        let expected = inset_rect(target, style.inset_px, 24);
+        assert_eq!(r.left, expected.x);
+        assert_eq!(r.top, expected.y);
+        assert_eq!(r.right - r.left, expected.width);
+        assert_eq!(r.bottom - r.top, expected.height);
+
+        overlay.hide_immediate();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
     }
 }
