@@ -1,0 +1,914 @@
+//! `wws`: Windows Window Snapping CLI and runtime event loop.
+//!
+//! Commands:
+//! - `wws run [--debug-log <path>] [--debug-stderr] [--no-animate] [--safe-animation] [--full-disable-snap] [--no-mouse-snap]`
+//! - `wws install [--elevated]`
+//! - `wws uninstall`
+//! - `wws restore-settings`
+//! - `wws status`
+
+use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::json;
+use windows::Win32::Foundation::BOOL;
+use windows::Win32::System::Console::{
+    SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
+    CTRL_SHUTDOWN_EVENT,
+};
+
+use windows_window_snapping::animator::{
+    os_animations_enabled, AnimationConfig, Animator, DEFAULT_BASE_DURATION_MS,
+};
+use windows_window_snapping::core::engine::{rectangle, step, Direction, Layout, FULL};
+use windows_window_snapping::core::geometry::{same_frame, Rect, DEFAULT_TOLERANCE};
+use windows_window_snapping::core::monitor::{find_neighbor, MonitorRect};
+use windows_window_snapping::core::trace::Tracer;
+use windows_window_snapping::mouse::{
+    hwnd_from_raw, hwnd_to_raw, MouseConfig, MouseController, MouseEvent, MouseSnapRequest,
+};
+use windows_window_snapping::win32::{
+    default_backup_path, enable_per_monitor_dpi_v2, enumerate_monitors, foreground_window,
+    has_saved_backup, install_logon_task, is_elevated, is_foreground_elevated_inaccessible,
+    is_logon_task_installed, is_maximized, is_resizable, is_snappable, is_valid_window,
+    monitor_index_for_window, place_window, read_current_snap_settings, restore_saved_settings,
+    uninstall_logon_task, visible_rect, window_class_name, KeyboardHook, SettingsGuard,
+    SnapCommand,
+};
+
+/// Maximum queued arrow presses folded into one keyboard snap transition.
+const MAX_QUEUED: usize = 3;
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static CLEANUP_COMPLETED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_TX: Mutex<Option<mpsc::Sender<LoopEvent>>> = Mutex::new(None);
+
+#[derive(Debug, Clone)]
+enum Command {
+    Run(RunOptions),
+    Install { elevated: bool },
+    Uninstall,
+    RestoreSettings,
+    Status,
+    Help,
+    Version,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RunOptions {
+    debug_log: Option<PathBuf>,
+    debug_stderr: bool,
+    no_animate: bool,
+    safe_animation: bool,
+    full_disable_snap: bool,
+    no_mouse_snap: bool,
+}
+
+#[derive(Debug)]
+enum LoopEvent {
+    Key(SnapCommand),
+    Mouse(MouseEvent),
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WindowState {
+    layout: Layout,
+    monitor_id: isize,
+    /// Target work-area slot rectangle (`rectangle(layout, work_area)`).
+    rect: Rect,
+    /// Actual confirmed visible frame (may differ from `rect` when min-size clamped).
+    frame: Rect,
+    /// Monotonic per-snap generation so stale async placement results never overwrite newer state.
+    generation: u64,
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cmd = match parse_args(&args) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("error: {msg}\n");
+            print_usage();
+            return ExitCode::from(2);
+        }
+    };
+
+    let result = match cmd {
+        Command::Help => {
+            print_usage();
+            Ok(())
+        }
+        Command::Version => {
+            println!("wws {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Command::Status => cmd_status(),
+        Command::Install { elevated } => cmd_install(elevated),
+        Command::Uninstall => cmd_uninstall(),
+        Command::RestoreSettings => cmd_restore_settings(),
+        Command::Run(opts) => cmd_run(opts),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("wws: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_args(args: &[String]) -> Result<Command, String> {
+    if args.is_empty() {
+        return Ok(Command::Run(RunOptions::default()));
+    }
+    match args[0].as_str() {
+        "help" | "--help" | "-h" => Ok(Command::Help),
+        "--version" | "-V" => Ok(Command::Version),
+        "status" => {
+            if args.len() > 1 {
+                return Err(format!("unexpected argument for `status`: {}", args[1]));
+            }
+            Ok(Command::Status)
+        }
+        "uninstall" => {
+            if args.len() > 1 {
+                return Err(format!("unexpected argument for `uninstall`: {}", args[1]));
+            }
+            Ok(Command::Uninstall)
+        }
+        "restore-settings" => {
+            if args.len() > 1 {
+                return Err(format!(
+                    "unexpected argument for `restore-settings`: {}",
+                    args[1]
+                ));
+            }
+            Ok(Command::RestoreSettings)
+        }
+        "install" => {
+            let mut elevated = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--elevated" => elevated = true,
+                    other => return Err(format!("unknown flag for `install`: {other}")),
+                }
+            }
+            Ok(Command::Install { elevated })
+        }
+        "run" => parse_run_flags(&args[1..]).map(Command::Run),
+        first if first.starts_with('-') => parse_run_flags(args).map(Command::Run),
+        other => Err(format!("unknown subcommand `{other}`")),
+    }
+}
+
+fn parse_run_flags(args: &[String]) -> Result<RunOptions, String> {
+    let mut opts = RunOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--debug-log" => {
+                i += 1;
+                let Some(path) = args.get(i) else {
+                    return Err("--debug-log requires a file path".to_string());
+                };
+                opts.debug_log = Some(PathBuf::from(path));
+            }
+            "--debug-stderr" => opts.debug_stderr = true,
+            "--no-animate" => opts.no_animate = true,
+            "--safe-animation" => opts.safe_animation = true,
+            "--full-disable-snap" => opts.full_disable_snap = true,
+            "--no-mouse-snap" => opts.no_mouse_snap = true,
+            other => return Err(format!("unknown flag for `run`: {other}")),
+        }
+        i += 1;
+    }
+    Ok(opts)
+}
+
+fn print_usage() {
+    println!(
+        "\
+wws {version} - Ubuntu-style keyboard and 9-zone mouse window snapping for Windows
+
+USAGE:
+    wws <COMMAND> [OPTIONS]
+
+COMMANDS:
+    run [OPTIONS]        Start the keyboard & mouse snapping daemon (default)
+    install [--elevated] Register a logon scheduled task for wws
+    uninstall            Remove the logon scheduled task
+    restore-settings     Restore backed-up Windows native snap settings
+    status               Print elevation, settings, animation, and monitor status
+    help                 Show this help message
+
+RUN OPTIONS:
+    --debug-log <PATH>   Append structured TRACE/FRAME JSONL telemetry to PATH
+    --debug-stderr       Write structured TRACE/FRAME JSONL telemetry to stderr
+    --no-animate         Disable custom snap reveal animations
+    --safe-animation     Force Tier-2 zero-mutation snapshot animation
+    --full-disable-snap  Also disable SPI_SETWINARRANGING (and enable custom drag-from-maximize)
+    --no-mouse-snap      Disable custom 9-zone mouse snapping controller",
+        version = env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn cmd_status() -> Result<(), String> {
+    let _ = enable_per_monitor_dpi_v2();
+    let elevated = is_elevated();
+    let task_installed = is_logon_task_installed();
+    let backup_exists = has_saved_backup();
+    let backup_path = default_backup_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|e| format!("<error: {e}>"));
+    let snap = read_current_snap_settings();
+    let os_anim = os_animations_enabled();
+    let monitors = enumerate_monitors();
+
+    println!("wws version        : {}", env!("CARGO_PKG_VERSION"));
+    println!("elevated           : {elevated}");
+    println!("logon task         : {task_installed}");
+    println!("settings backup    : {backup_exists} ({backup_path})");
+    println!("os animations      : {os_anim}");
+    println!(
+        "windows snap state : dock_moving={:?}, snap_sizing={:?}, win_arranging={:?}",
+        snap.dock_moving, snap.snap_sizing, snap.win_arranging
+    );
+    println!("monitors ({}):", monitors.len());
+    for (idx, m) in monitors.iter().enumerate() {
+        println!(
+            "  [{idx}] id={} primary={} dpi={} bounds=({}, {}, {}x{}) work_area=({}, {}, {}x{})",
+            m.id,
+            m.primary,
+            m.scale_dpi,
+            m.bounds.x,
+            m.bounds.y,
+            m.bounds.width,
+            m.bounds.height,
+            m.work_area.x,
+            m.work_area.y,
+            m.work_area.width,
+            m.work_area.height
+        );
+    }
+    Ok(())
+}
+
+fn cmd_install(elevated: bool) -> Result<(), String> {
+    let exe = env::current_exe().map_err(|e| format!("failed to locate wws executable: {e}"))?;
+    install_logon_task(&exe, elevated)?;
+    println!(
+        "wws: installed logon task for {} (elevated={elevated})",
+        exe.display()
+    );
+    Ok(())
+}
+
+fn cmd_uninstall() -> Result<(), String> {
+    uninstall_logon_task()?;
+    println!("wws: uninstalled logon task");
+    Ok(())
+}
+
+fn cmd_restore_settings() -> Result<(), String> {
+    let restored = restore_saved_settings()?;
+    if restored {
+        println!("wws: restored original Windows snap settings and cleared backup");
+    } else {
+        println!("wws: no saved settings backup found (nothing to restore)");
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
+    match ctrl_type {
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
+        | CTRL_SHUTDOWN_EVENT => {
+            SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+            if let Ok(guard) = SHUTDOWN_TX.lock() {
+                if let Some(tx) = guard.as_ref() {
+                    let _ = tx.send(LoopEvent::Shutdown);
+                }
+            }
+            // For close/logoff/shutdown, wait briefly so SettingsGuard::drop() completes
+            // before Windows terminates the process.
+            if matches!(
+                ctrl_type,
+                CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+            ) {
+                for _ in 0..200 {
+                    if CLEANUP_COMPLETED.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            BOOL(1)
+        }
+        _ => BOOL(0),
+    }
+}
+
+fn install_ctrl_handler(tx: mpsc::Sender<LoopEvent>) {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    CLEANUP_COMPLETED.store(false, Ordering::SeqCst);
+    if let Ok(mut guard) = SHUTDOWN_TX.lock() {
+        *guard = Some(tx);
+    }
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
+    }
+}
+
+fn clear_ctrl_handler() {
+    CLEANUP_COMPLETED.store(true, Ordering::SeqCst);
+    if let Ok(mut guard) = SHUTDOWN_TX.lock() {
+        *guard = None;
+    }
+}
+
+fn build_tracer(opts: &RunOptions) -> Result<Arc<Tracer>, String> {
+    if let Some(ref path) = opts.debug_log {
+        let tracer = Tracer::to_file(path)
+            .map_err(|e| format!("failed to open debug log {}: {e}", path.display()))?;
+        Ok(Arc::new(tracer))
+    } else if opts.debug_stderr {
+        Ok(Arc::new(Tracer::to_stderr(true)))
+    } else {
+        Ok(Arc::new(Tracer::disabled()))
+    }
+}
+
+fn cmd_run(opts: RunOptions) -> Result<(), String> {
+    enable_per_monitor_dpi_v2()?;
+    let tracer = build_tracer(&opts)?;
+    let (event_tx, event_rx) = mpsc::channel::<LoopEvent>();
+    install_ctrl_handler(event_tx.clone());
+
+    let run_result = run_event_loop(&opts, Arc::clone(&tracer), event_tx, event_rx);
+    tracer.flush();
+    clear_ctrl_handler();
+    run_result
+}
+
+fn run_event_loop(
+    opts: &RunOptions,
+    tracer: Arc<Tracer>,
+    event_tx: mpsc::Sender<LoopEvent>,
+    event_rx: mpsc::Receiver<LoopEvent>,
+) -> Result<(), String> {
+    // 1. Disable Windows native snap overlays/flyouts with crash-safe RAII restore.
+    let mut settings_guard = SettingsGuard::apply(opts.full_disable_snap)?;
+    tracer.trace(
+        "startup",
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "elevated": is_elevated(),
+            "noAnimate": opts.no_animate,
+            "safeAnimation": opts.safe_animation,
+            "fullDisableSnap": opts.full_disable_snap,
+            "mouseSnap": !opts.no_mouse_snap,
+            "osAnimations": os_animations_enabled(),
+        }),
+    );
+
+    // 2. Initialize reveal animator.
+    let anim_config = AnimationConfig {
+        base_duration_ms: if opts.no_animate {
+            0.0
+        } else {
+            DEFAULT_BASE_DURATION_MS
+        },
+        safe_animation: opts.safe_animation,
+        enable_dwm_thumbnail: true,
+    };
+    let animator = Arc::new(Animator::new(anim_config, Arc::clone(&tracer)));
+
+    // 3. Start global WH_KEYBOARD_LL hook and forward commands into unified channel.
+    let (key_tx, key_rx) = mpsc::channel::<SnapCommand>();
+    let mut keyboard_hook = KeyboardHook::start(key_tx)?;
+    let key_fwd_tx = event_tx.clone();
+    let key_fwd_thread = thread::Builder::new()
+        .name("wws-key-fwd".to_string())
+        .spawn(move || {
+            while let Ok(cmd) = key_rx.recv() {
+                if key_fwd_tx.send(LoopEvent::Key(cmd)).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok();
+
+    // 4. Start custom 9-zone mouse snapping controller (unless disabled).
+    let mut mouse_controller = if opts.no_mouse_snap {
+        None
+    } else {
+        let mouse_cfg = MouseConfig {
+            enable_drag_from_maximize: opts.full_disable_snap,
+            ..MouseConfig::default()
+        };
+        let (ctrl, mouse_rx) = MouseController::start_channel(mouse_cfg, Arc::clone(&tracer))?;
+        let mouse_fwd_tx = event_tx.clone();
+        let _ = thread::Builder::new()
+            .name("wws-mouse-fwd".to_string())
+            .spawn(move || {
+                while let Ok(ev) = mouse_rx.recv() {
+                    if mouse_fwd_tx.send(LoopEvent::Mouse(ev)).is_err() {
+                        break;
+                    }
+                }
+            });
+        Some(ctrl)
+    };
+
+    let states: Arc<Mutex<HashMap<isize, WindowState>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut next_gen: u64 = 1;
+    let mut deferred: VecDeque<LoopEvent> = VecDeque::new();
+
+    println!(
+        "wws: active (Win+Arrow keyboard snapping{}). Press Ctrl+C to exit and restore settings.",
+        if opts.no_mouse_snap {
+            ""
+        } else {
+            " + 9-zone mouse snapping"
+        }
+    );
+    tracer.flush();
+
+    // 5. Unified event loop.
+    loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let next_event = if let Some(ev) = deferred.pop_front() {
+            Some(ev)
+        } else {
+            match event_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(ev) => Some(ev),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        };
+
+        let Some(event) = next_event else {
+            continue;
+        };
+
+        match event {
+            LoopEvent::Shutdown => break,
+            LoopEvent::Key(first_cmd) => {
+                // Fold up to MAX_QUEUED immediately-queued arrow presses into one transition.
+                let mut directions = Vec::with_capacity(MAX_QUEUED);
+                directions.push(first_cmd.direction);
+                while directions.len() < MAX_QUEUED {
+                    match event_rx.try_recv() {
+                        Ok(LoopEvent::Key(cmd)) => directions.push(cmd.direction),
+                        Ok(other) => {
+                            deferred.push_back(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                // Drop any excess burst presses beyond MAX_QUEUED still waiting right now
+                // only if they are pure key commands? Keeping them in event_rx lets them
+                // run as the next folded step, matching extension.js MAX_QUEUED semantics.
+                handle_keyboard_snap(
+                    &directions,
+                    &states,
+                    &mut next_gen,
+                    &animator,
+                    mouse_controller.as_ref(),
+                    &tracer,
+                );
+                prune_invalid_states(&states);
+                tracer.flush();
+            }
+            LoopEvent::Mouse(mouse_event) => {
+                handle_mouse_event(
+                    mouse_event,
+                    &states,
+                    &animator,
+                    mouse_controller.as_ref(),
+                    &tracer,
+                );
+                tracer.flush();
+            }
+        }
+    }
+
+    // 6. Deterministic shutdown order: cancel animations -> stop hooks/controllers -> restore settings.
+    tracer.trace("shutdown", json!({}));
+    animator.cancel_all();
+    keyboard_hook.stop();
+    if let Some(mut ctrl) = mouse_controller.take() {
+        ctrl.stop();
+    }
+    drop(event_tx);
+    if let Some(handle) = key_fwd_thread {
+        let _ = handle.join();
+    }
+    if let Err(err) = settings_guard.restore() {
+        eprintln!("wws: warning: failed to restore snap settings cleanly: {err}");
+    }
+    tracer.flush();
+    Ok(())
+}
+
+fn handle_keyboard_snap(
+    directions: &[Direction],
+    states: &Arc<Mutex<HashMap<isize, WindowState>>>,
+    next_gen: &mut u64,
+    animator: &Arc<Animator>,
+    mouse_ctrl: Option<&MouseController>,
+    tracer: &Arc<Tracer>,
+) {
+    let Some(hwnd) = foreground_window() else {
+        return;
+    };
+    let hwnd_raw = hwnd_to_raw(hwnd);
+    let app_name = window_class_name(hwnd);
+
+    if is_foreground_elevated_inaccessible(hwnd) {
+        tracer.trace(
+            "rejected-uipi",
+            json!({
+                "hwnd": hwnd_raw,
+                "app": app_name,
+                "directions": directions,
+                "hint": "elevated foreground window requires elevated wws (install --elevated)",
+            }),
+        );
+        return;
+    }
+
+    let maximized = is_maximized(hwnd);
+    if !is_snappable(hwnd) || (!maximized && !is_resizable(hwnd)) {
+        tracer.trace(
+            "rejected-capability",
+            json!({
+                "hwnd": hwnd_raw,
+                "app": app_name,
+                "directions": directions,
+                "maximized": maximized,
+            }),
+        );
+        if let Ok(mut map) = states.lock() {
+            map.remove(&hwnd_raw);
+        }
+        return;
+    }
+
+    let monitors = enumerate_monitors();
+    if monitors.is_empty() {
+        return;
+    }
+
+    // Interrupt any running animation and get its exact current on-screen outline.
+    let interrupted_outline = animator.cancel_for(hwnd);
+    let was_animating = interrupted_outline.is_some();
+
+    let Some(current_visible) = visible_rect(hwnd) else {
+        return;
+    };
+    let Some(current_mon_idx) = monitor_index_for_window(hwnd, &monitors) else {
+        return;
+    };
+    let current_mon = monitors[current_mon_idx];
+
+    let prior_state = states.lock().ok().and_then(|map| map.get(&hwnd_raw).copied());
+
+    // Determine whether existing tracked state still applies.
+    // An interrupted snap continues from its intended layout & monitor (if that monitor still exists).
+    let (tracked, start_mon_idx, base_layout) = if let Some(state) = prior_state {
+        if was_animating {
+            if let Some(idx) = monitors.iter().position(|m| m.id == state.monitor_id) {
+                (true, idx, state.layout)
+            } else {
+                (false, current_mon_idx, FULL)
+            }
+        } else {
+            let same_mon = state.monitor_id == current_mon.id;
+            let frame_matches = same_frame(current_visible, state.frame, DEFAULT_TOLERANCE);
+            let max_matches = if state.layout.is_full() {
+                maximized
+            } else {
+                !maximized
+            };
+            if same_mon && frame_matches && max_matches {
+                (true, current_mon_idx, state.layout)
+            } else {
+                (false, current_mon_idx, FULL)
+            }
+        }
+    } else {
+        (false, current_mon_idx, FULL)
+    };
+
+    // Fold every queued direction through the pure engine + geometric monitor adjacency.
+    let mut layout = base_layout;
+    let mut target_mon_idx = start_mon_idx;
+    let mut crossings: Vec<Direction> = Vec::new();
+    for &dir in directions {
+        let neighbor = find_neighbor(&monitors, target_mon_idx, dir);
+        let res = step(layout, dir, neighbor.is_some());
+        layout = res.layout;
+        if let Some(cross_dir) = res.cross {
+            if let Some(next_idx) = neighbor {
+                target_mon_idx = next_idx;
+                crossings.push(cross_dir);
+            }
+        }
+    }
+
+    let target_mon: MonitorRect = monitors[target_mon_idx];
+    let target_rect = rectangle(layout, target_mon.work_area);
+    let maximize = layout.is_full();
+
+    tracer.trace(
+        "decision",
+        json!({
+            "hwnd": hwnd_raw,
+            "app": app_name,
+            "directions": directions,
+            "tracked": tracked,
+            "interrupted": was_animating,
+            "crossings": crossings,
+            "targetMonitor": target_mon_idx,
+            "layout": layout,
+            "target": target_rect,
+            "maximize": maximize,
+        }),
+    );
+
+    // At an outer edge, an unchanged accepted half needs no new placement transaction.
+    if tracked
+        && !was_animating
+        && target_mon_idx == start_mon_idx
+        && prior_state.is_some_and(|s| same_frame(target_rect, s.rect, 0) && s.layout == layout)
+    {
+        tracer.trace(
+            "unchanged",
+            json!({
+                "hwnd": hwnd_raw,
+                "app": app_name,
+                "directions": directions,
+            }),
+        );
+        return;
+    }
+
+    // Preserve pre-snap floating rect so dragging a keyboard-snapped window out
+    // restores its original floating dimensions.
+    if let Some(ctrl) = mouse_ctrl {
+        if !maximized && !tracked {
+            ctrl.record_tiled(hwnd, current_visible);
+        }
+    }
+
+    let from_rect = interrupted_outline.unwrap_or(current_visible);
+    let gen = *next_gen;
+    *next_gen = next_gen.wrapping_add(1);
+
+    if let Ok(mut map) = states.lock() {
+        map.insert(
+            hwnd_raw,
+            WindowState {
+                layout,
+                monitor_id: target_mon.id,
+                rect: target_rect,
+                frame: target_rect,
+                generation: gen,
+            },
+        );
+    }
+
+    let states_for_apply = Arc::clone(states);
+    let tracer_for_apply = Arc::clone(tracer);
+    let work_area = target_mon.work_area;
+    let app_for_apply = app_name.clone();
+
+    animator.animate_snap(hwnd, from_rect, target_rect, app_name, move |rect| {
+        let hw = hwnd_from_raw(hwnd_raw);
+        match place_window(hw, rect, work_area, maximize) {
+            Ok(placed) => {
+                if let Ok(mut map) = states_for_apply.lock() {
+                    if let Some(entry) = map.get_mut(&hwnd_raw) {
+                        if entry.generation == gen {
+                            entry.frame = placed.visible_rect;
+                        }
+                    }
+                }
+                tracer_for_apply.trace(
+                    "placed",
+                    json!({
+                        "hwnd": hwnd_raw,
+                        "app": app_for_apply,
+                        "frame": placed.visible_rect,
+                        "maximized": placed.maximized,
+                        "minSizeClamped": placed.min_size_clamped,
+                    }),
+                );
+            }
+            Err(err) => {
+                if let Ok(mut map) = states_for_apply.lock() {
+                    if map.get(&hwnd_raw).is_some_and(|e| e.generation == gen) {
+                        map.remove(&hwnd_raw);
+                    }
+                }
+                tracer_for_apply.trace(
+                    "place-error",
+                    json!({
+                        "hwnd": hwnd_raw,
+                        "app": app_for_apply,
+                        "error": err,
+                    }),
+                );
+            }
+        }
+    });
+}
+
+fn handle_mouse_event(
+    event: MouseEvent,
+    states: &Arc<Mutex<HashMap<isize, WindowState>>>,
+    animator: &Arc<Animator>,
+    mouse_ctrl: Option<&MouseController>,
+    tracer: &Arc<Tracer>,
+) {
+    match event {
+        MouseEvent::DragStarted { hwnd } => {
+            let hw = hwnd_from_raw(hwnd);
+            let _ = animator.cancel_for(hw);
+            if let Ok(mut map) = states.lock() {
+                map.remove(&hwnd);
+            }
+            tracer.trace("mouse-drag-start", json!({ "hwnd": hwnd }));
+        }
+        MouseEvent::Resized { hwnd } => {
+            let hw = hwnd_from_raw(hwnd);
+            let _ = animator.cancel_for(hw);
+            if let Ok(mut map) = states.lock() {
+                map.remove(&hwnd);
+            }
+            tracer.trace("mouse-resize", json!({ "hwnd": hwnd }));
+        }
+        MouseEvent::Untiled {
+            hwnd,
+            restored_rect,
+        } => {
+            if let Ok(mut map) = states.lock() {
+                map.remove(&hwnd);
+            }
+            tracer.trace(
+                "mouse-untile",
+                json!({ "hwnd": hwnd, "restoredRect": restored_rect }),
+            );
+        }
+        MouseEvent::WindowDestroyed { hwnd } => {
+            let hw = hwnd_from_raw(hwnd);
+            let _ = animator.cancel_for(hw);
+            if let Ok(mut map) = states.lock() {
+                map.remove(&hwnd);
+            }
+        }
+        MouseEvent::Snap(req) => {
+            handle_mouse_snap(req, states, animator, mouse_ctrl, tracer);
+        }
+    }
+}
+
+fn handle_mouse_snap(
+    req: MouseSnapRequest,
+    states: &Arc<Mutex<HashMap<isize, WindowState>>>,
+    animator: &Arc<Animator>,
+    mouse_ctrl: Option<&MouseController>,
+    tracer: &Arc<Tracer>,
+) {
+    let hw = req.as_hwnd();
+    let app_name = window_class_name(hw);
+
+    // Per RULES.md: an already mouse-snapped window starts a fresh keyboard sequence.
+    if let Ok(mut map) = states.lock() {
+        map.remove(&req.hwnd);
+    }
+
+    if let Some(ctrl) = mouse_ctrl {
+        ctrl.record_tiled(hw, req.untiled_rect);
+    }
+
+    let from_rect = animator.cancel_for(hw).unwrap_or(req.from_rect);
+    tracer.trace(
+        "mouse-snap",
+        json!({
+            "hwnd": req.hwnd,
+            "app": app_name,
+            "zone": req.zone,
+            "monitor": req.monitor_idx,
+            "from": from_rect,
+            "target": req.target_rect,
+            "maximize": req.maximize,
+        }),
+    );
+
+    let tracer_for_apply = Arc::clone(tracer);
+    let app_for_apply = app_name.clone();
+    let work_area = req.monitor.work_area;
+    let maximize = req.maximize;
+    let hwnd_raw = req.hwnd;
+
+    animator.animate_snap(hw, from_rect, req.target_rect, app_name, move |rect| {
+        let target_hw = hwnd_from_raw(hwnd_raw);
+        match place_window(target_hw, rect, work_area, maximize) {
+            Ok(placed) => {
+                tracer_for_apply.trace(
+                    "mouse-placed",
+                    json!({
+                        "hwnd": hwnd_raw,
+                        "app": app_for_apply,
+                        "frame": placed.visible_rect,
+                        "maximized": placed.maximized,
+                        "minSizeClamped": placed.min_size_clamped,
+                    }),
+                );
+            }
+            Err(err) => {
+                tracer_for_apply.trace(
+                    "mouse-place-error",
+                    json!({
+                        "hwnd": hwnd_raw,
+                        "app": app_for_apply,
+                        "error": err,
+                    }),
+                );
+            }
+        }
+    });
+}
+
+fn prune_invalid_states(states: &Arc<Mutex<HashMap<isize, WindowState>>>) {
+    if let Ok(mut map) = states.lock() {
+        if map.len() > 64 {
+            map.retain(|&raw, _| is_valid_window(hwnd_from_raw(raw)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_all_subcommands_and_flags() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        assert!(matches!(parse_args(&s(&[])), Ok(Command::Run(_))));
+        assert!(matches!(parse_args(&s(&["status"])), Ok(Command::Status)));
+        assert!(matches!(
+            parse_args(&s(&["uninstall"])),
+            Ok(Command::Uninstall)
+        ));
+        assert!(matches!(
+            parse_args(&s(&["restore-settings"])),
+            Ok(Command::RestoreSettings)
+        ));
+        assert!(matches!(
+            parse_args(&s(&["install"])),
+            Ok(Command::Install { elevated: false })
+        ));
+        assert!(matches!(
+            parse_args(&s(&["install", "--elevated"])),
+            Ok(Command::Install { elevated: true })
+        ));
+
+        match parse_args(&s(&[
+            "run",
+            "--debug-log",
+            "C:\\temp\\wws.jsonl",
+            "--no-animate",
+            "--safe-animation",
+            "--full-disable-snap",
+            "--no-mouse-snap",
+        ])) {
+            Ok(Command::Run(opts)) => {
+                assert_eq!(opts.debug_log, Some(PathBuf::from("C:\\temp\\wws.jsonl")));
+                assert!(opts.no_animate);
+                assert!(opts.safe_animation);
+                assert!(opts.full_disable_snap);
+                assert!(opts.no_mouse_snap);
+            }
+            other => panic!("unexpected parse result: {other:?}"),
+        }
+
+        assert!(parse_args(&s(&["run", "--debug-log"])).is_err());
+        assert!(parse_args(&s(&["unknown"])).is_err());
+    }
+}

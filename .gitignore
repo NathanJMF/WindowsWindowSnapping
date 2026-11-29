@@ -1,0 +1,18 @@
+# Build outputs
+/target/
+__pycache__/
+*.pyc
+
+# Debug & VM test logs
+*.log
+*.jsonl
+/vm-test-logs/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/

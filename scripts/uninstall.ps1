@@ -1,0 +1,86 @@
+<#
+.SYNOPSIS
+    Uninstalls WindowsWindowSnapping (wws.exe), restores native Windows snap settings, and removes its logon task.
+
+.DESCRIPTION
+    1. Stops any running `wws` process.
+    2. Runs `wws.exe restore-settings` so Windows native Snap / SPI / Explorer
+       settings are restored cleanly from saved-settings.json.
+    3. Runs `wws.exe uninstall` (and cleans up any residual WindowsWindowSnapping
+       scheduled task via schtasks.exe if still present).
+    4. Removes `wws.exe` and (unless -KeepConfig is passed) the install directory.
+
+.EXAMPLE
+    .\scripts\uninstall.ps1
+    .\scripts\uninstall.ps1 -KeepConfig
+#>
+
+[CmdletBinding()]
+param(
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "WindowsWindowSnapping"),
+
+    [switch]$KeepConfig
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$installedExe = Join-Path $InstallDir "wws.exe"
+
+# 1. Stop any running wws process
+$running = Get-Process -Name "wws" -ErrorAction SilentlyContinue
+if ($running) {
+    Write-Host "[wws-uninstall] Stopping running wws process(es)..."
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 400
+}
+
+# 2. Restore Windows snap settings and unregister logon task via wws.exe if present
+if (Test-Path -LiteralPath $installedExe) {
+    Write-Host "[wws-uninstall] Restoring original Windows snap settings..."
+    & $installedExe restore-settings
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "wws.exe restore-settings exited with code $LASTEXITCODE."
+    }
+
+    Write-Host "[wws-uninstall] Removing logon task via wws.exe uninstall..."
+    & $installedExe uninstall
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "wws.exe uninstall exited with code $LASTEXITCODE."
+    }
+}
+else {
+    Write-Host "[wws-uninstall] Binary not found at $installedExe; checking scheduled tasks directly..."
+}
+
+# 3. Ensure no residual scheduled task remains
+$taskNames = @("WindowsWindowSnapping", "WindowsWindowSnapping-Elevated")
+foreach ($tn in $taskNames) {
+    $null = & schtasks.exe /Query /TN $tn 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "[wws-uninstall] Deleting residual scheduled task '$tn'..."
+        & schtasks.exe /Delete /TN $tn /F
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Could not delete scheduled task '$tn' (may require an elevated PowerShell prompt)."
+        }
+    }
+}
+
+# 4. Remove binary (and install directory unless -KeepConfig)
+if (Test-Path -LiteralPath $installedExe) {
+    Remove-Item -LiteralPath $installedExe -Force
+    Write-Host "[wws-uninstall] Removed $installedExe"
+}
+
+if (-not $KeepConfig -and (Test-Path -LiteralPath $InstallDir)) {
+    $remaining = Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
+    if (-not $remaining -or ($remaining.Count -eq 0)) {
+        Remove-Item -LiteralPath $InstallDir -Force
+        Write-Host "[wws-uninstall] Removed empty directory $InstallDir"
+    }
+    else {
+        Write-Host "[wws-uninstall] Directory $InstallDir still contains files ($($remaining.Name -join ', ')); leaving intact. Remove manually if unwanted."
+    }
+}
+
+Write-Host "[wws-uninstall] Uninstall complete."
