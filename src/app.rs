@@ -30,7 +30,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, GetMessageW,
     IsWindow, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage,
-    WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW,
+    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW,
     WS_OVERLAPPED,
 };
 
@@ -62,6 +62,11 @@ use crate::win32::{
 /// to trigger a graceful shutdown that restores snapped window corners and
 /// original Windows snap settings.
 pub const CONTROL_WINDOW_CLASS: &str = "WindowsWindowSnappingControl";
+
+/// Private message posted by [`ControlWindowGuard::stop`] after full runtime
+/// teardown has finished, destroying the control window so `wws stop` only
+/// observes `!IsWindow(hwnd)` once corners and Windows settings are restored.
+const WM_CTRL_DESTROY: u32 = WM_APP + 1;
 
 /// Maximum queued arrow presses folded into one keyboard snap transition.
 const MAX_QUEUED: usize = 3;
@@ -481,7 +486,13 @@ unsafe extern "system" fn control_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            // Signal the event loop to tear down cleanly, leaving the control
+            // window alive until `ControlWindowGuard::stop()` posts `WM_CTRL_DESTROY`
+            // after all cleanup (animations, corners, Windows snap settings) finishes.
             request_shutdown(false);
+            LRESULT(0)
+        }
+        WM_CTRL_DESTROY => {
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -571,7 +582,7 @@ impl ControlWindowGuard {
         if self.hwnd_raw != 0 {
             let hwnd = HWND(self.hwnd_raw as *mut c_void);
             if unsafe { IsWindow(hwnd).as_bool() } {
-                let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                let _ = unsafe { PostMessageW(hwnd, WM_CTRL_DESTROY, WPARAM(0), LPARAM(0)) };
             }
             self.hwnd_raw = 0;
         }
@@ -1205,17 +1216,33 @@ mod tests {
 
     #[test]
     fn control_window_starts_receives_wm_close_and_drops_cleanly() {
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
         let mut ctrl = ControlWindowGuard::start().expect("control window should start");
+        let hwnd = HWND(ctrl.hwnd_raw as *mut c_void);
         let found = find_control_windows();
         assert!(
             found.iter().any(|h| h.0 as isize == ctrl.hwnd_raw),
             "control window should be discoverable by class name"
         );
+
+        // Posting WM_CLOSE requests shutdown while keeping the control window
+        // alive until ControlWindowGuard::stop() completes teardown.
+        let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(SHUTDOWN_REQUESTED.load(Ordering::SeqCst));
+        assert!(
+            unsafe { IsWindow(hwnd).as_bool() },
+            "control window must remain alive during teardown until stop()"
+        );
+
         ctrl.stop();
         assert!(
             !find_control_windows()
                 .iter()
-                .any(|h| h.0 as isize == ctrl.hwnd_raw),
+                .any(|h| h.0 as isize == hwnd.0 as isize),
             "control window should be destroyed after stop"
         );
     }
