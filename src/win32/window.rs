@@ -1,15 +1,19 @@
 //! Documented Win32/DWM window inspection, invisible-border math, RAII
 //! transition suppression, and update-safe window placement.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, ERROR_ACCESS_DENIED, HANDLE, HWND, RECT,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-    DWMWA_TRANSITIONS_FORCEDISABLED,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
@@ -25,8 +29,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::core::geometry::{grown_frame, same_frame, Rect};
-use crate::win32::dpi::{monitor_for_window, primary_monitor, rect_from_win32, rect_to_win32};
+use crate::core::monitor::MonitorRect;
+use crate::win32::dpi::{
+    enumerate_monitors, monitor_for_window, primary_monitor, rect_from_win32, rect_to_win32,
+};
 use crate::win32::elevation::is_elevated;
+
+/// Safety cap (in physical pixels) on `DWMWA_VISIBLE_FRAME_BORDER_THICKNESS`
+/// outward edge expansion so malformed drivers or exotic themes cannot push a
+/// snapped window far off-screen.
+pub const MAX_VISIBLE_BORDER_COMPENSATION_PX: i32 = 4;
+
+fn squared_corners_set() -> &'static Mutex<HashSet<isize>> {
+    static SET: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 /// Shell and desktop window classes that must never be snapped.
 const EXCLUDED_CLASSES: &[&str] = &[
@@ -314,6 +331,222 @@ pub fn compute_insets(raw: Rect, visible: Rect) -> FrameInsets {
     }
 }
 
+/// Queries Windows 11's translucent visible outer frame border thickness
+/// (`DWMWA_VISIBLE_FRAME_BORDER_THICKNESS`, typically 1 px at 96 DPI),
+/// clamped to `0..=MAX_VISIBLE_BORDER_COMPENSATION_PX`. Returns `0` on
+/// Windows 10 or when unsupported.
+pub fn visible_frame_border_thickness(hwnd: HWND) -> i32 {
+    if !is_valid_window(hwnd) {
+        return 0;
+    }
+    let mut thickness: u32 = 0;
+    let res = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_VISIBLE_FRAME_BORDER_THICKNESS,
+            (&mut thickness as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if res.is_ok() {
+        (thickness.min(MAX_VISIBLE_BORDER_COMPENSATION_PX as u32)) as i32
+    } else {
+        0
+    }
+}
+
+/// Expands a snapped (non-maximized) target rectangle outward by `border` px
+/// on edges that do **not** cross a shared inter-monitor boundary onto an
+/// adjacent display.
+///
+/// On Windows 11, `DWMWA_EXTENDED_FRAME_BOUNDS` includes a 1 px translucent
+/// outer border (`DWMWA_VISIBLE_FRAME_BORDER_THICKNESS`) on all 4 sides.
+/// Pushing that 1 px translucent border off outer screen edges, behind the
+/// taskbar, and over interior seams eliminates visible wallpaper bleed at
+/// monitor edges and the 2 px seam between adjacent snapped windows while
+/// never spilling onto a neighbouring monitor.
+pub fn flush_border_adjusted_rect(
+    target_visible: Rect,
+    monitor_work_area: Rect,
+    monitors: &[MonitorRect],
+    border: i32,
+) -> Rect {
+    let border = border.clamp(0, MAX_VISIBLE_BORDER_COMPENSATION_PX);
+    if border == 0 || target_visible.width <= 0 || target_visible.height <= 0 {
+        return target_visible;
+    }
+
+    // Locate the destination monitor in `monitors` (prefer exact work-area
+    // match, fall back to largest intersection area).
+    let target_mon = monitors
+        .iter()
+        .find(|m| m.work_area == monitor_work_area)
+        .or_else(|| {
+            monitors
+                .iter()
+                .max_by_key(|m| m.bounds.intersection_area(target_visible))
+                .filter(|m| m.bounds.intersection_area(target_visible) > 0)
+        });
+
+    let (shared_left, shared_right, shared_top, shared_bottom) = if let Some(mon) = target_mon {
+        let on_bounds_left = target_visible.left() <= mon.bounds.left();
+        let on_bounds_right = target_visible.right() >= mon.bounds.right();
+        let on_bounds_top = target_visible.top() <= mon.bounds.top();
+        let on_bounds_bottom = target_visible.bottom() >= mon.bounds.bottom();
+
+        let shared_l = on_bounds_left
+            && monitors.iter().any(|o| {
+                o.id != mon.id
+                    && (o.bounds.right() - mon.bounds.left()).abs() <= 1
+                    && spans_overlap(
+                        o.bounds.top(),
+                        o.bounds.bottom(),
+                        target_visible.top(),
+                        target_visible.bottom(),
+                    )
+            });
+        let shared_r = on_bounds_right
+            && monitors.iter().any(|o| {
+                o.id != mon.id
+                    && (o.bounds.left() - mon.bounds.right()).abs() <= 1
+                    && spans_overlap(
+                        o.bounds.top(),
+                        o.bounds.bottom(),
+                        target_visible.top(),
+                        target_visible.bottom(),
+                    )
+            });
+        let shared_t = on_bounds_top
+            && monitors.iter().any(|o| {
+                o.id != mon.id
+                    && (o.bounds.bottom() - mon.bounds.top()).abs() <= 1
+                    && spans_overlap(
+                        o.bounds.left(),
+                        o.bounds.right(),
+                        target_visible.left(),
+                        target_visible.right(),
+                    )
+            });
+        let shared_b = on_bounds_bottom
+            && monitors.iter().any(|o| {
+                o.id != mon.id
+                    && (o.bounds.top() - mon.bounds.bottom()).abs() <= 1
+                    && spans_overlap(
+                        o.bounds.left(),
+                        o.bounds.right(),
+                        target_visible.left(),
+                        target_visible.right(),
+                    )
+            });
+        (shared_l, shared_r, shared_t, shared_b)
+    } else {
+        (false, false, false, false)
+    };
+
+    let expand_left = if shared_left { 0 } else { border };
+    let expand_top = if shared_top { 0 } else { border };
+    let expand_right = if shared_right { 0 } else { border };
+    let expand_bottom = if shared_bottom { 0 } else { border };
+
+    Rect {
+        x: target_visible.x - expand_left,
+        y: target_visible.y - expand_top,
+        width: target_visible.width + expand_left + expand_right,
+        height: target_visible.height + expand_top + expand_bottom,
+    }
+}
+
+#[inline]
+fn spans_overlap(a_start: i32, a_end: i32, b_start: i32, b_end: i32) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+/// Sets or restores Windows 11's `DWMWA_WINDOW_CORNER_PREFERENCE` on `hwnd`
+/// so snapped halves/quarters have flush square corners (`DWMWCP_DONOTROUND`)
+/// and untiled/restored windows regain their default rounded corners
+/// (`DWMWCP_DEFAULT`).
+///
+/// Degrades gracefully (returns `false`) on Windows 10 or if DWM rejects
+/// cross-process modification (`E_ACCESSDENIED`). Tracks only HWNDs we
+/// actually modified so [`restore_window_corners`] and
+/// [`restore_all_window_corners`] never clobber untouched windows.
+pub fn set_snapped_corners(hwnd: HWND, snapped: bool) -> bool {
+    if !is_valid_window(hwnd) {
+        if let Ok(mut set) = squared_corners_set().lock() {
+            set.remove(&(hwnd.0 as isize));
+        }
+        return false;
+    }
+
+    let raw = hwnd.0 as isize;
+    if snapped {
+        let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
+        let res = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast::<c_void>(),
+                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            )
+        };
+        if res.is_ok() {
+            if let Ok(mut set) = squared_corners_set().lock() {
+                set.insert(raw);
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        let was_tracked = squared_corners_set()
+            .lock()
+            .map(|mut set| set.remove(&raw))
+            .unwrap_or(false);
+        if !was_tracked {
+            return false;
+        }
+        let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DEFAULT;
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast::<c_void>(),
+                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            )
+            .is_ok()
+        }
+    }
+}
+
+/// Restores default Windows 11 rounded corners on `hwnd` if `wws` previously
+/// squared them during snapping. Safe to call on any HWND (no-op if untouched).
+pub fn restore_window_corners(hwnd: HWND) {
+    let _ = set_snapped_corners(hwnd, false);
+}
+
+/// Restores default Windows 11 rounded corners on all windows whose corners
+/// were squared by `wws` (called on clean shutdown).
+pub fn restore_all_window_corners() {
+    let tracked: Vec<isize> = squared_corners_set()
+        .lock()
+        .map(|mut set| set.drain().collect())
+        .unwrap_or_default();
+    let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DEFAULT;
+    for raw in tracked {
+        let hwnd = HWND(raw as *mut c_void);
+        if is_valid_window(hwnd) {
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&pref as *const DWM_WINDOW_CORNER_PREFERENCE).cast::<c_void>(),
+                    size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+                );
+            }
+        }
+    }
+}
+
 /// Expands `target_visible` by `insets` to obtain the raw rectangle to pass to
 /// `SetWindowPos` so the visible DWM frame lands exactly on `target_visible`.
 #[inline]
@@ -422,11 +655,13 @@ fn screen_to_workspace_rect(screen: Rect) -> RECT {
 }
 
 /// Moves and resizes a restored (non-maximized) window so its visible DWM
-/// frame lands on `target_visible`, compensating for invisible borders.
+/// frame lands on `target_visible`, compensating for invisible borders and
+/// restoring default rounded corners if the window was previously snapped.
 pub fn set_window_visible_rect(hwnd: HWND, target_visible: Rect) -> Result<Rect, String> {
     if !is_valid_window(hwnd) {
         return Err("window handle is invalid".to_string());
     }
+    restore_window_corners(hwnd);
     let insets = frame_insets(hwnd);
     let raw = compensate_for_insets(target_visible, insets);
     unsafe {
@@ -447,18 +682,40 @@ pub fn set_window_visible_rect(hwnd: HWND, target_visible: Rect) -> Result<Rect,
 /// Places `hwnd` cleanly at `target_visible` on the monitor whose work area is
 /// `monitor_work_area`, optionally maximizing it for `FULL`.
 ///
+/// Enumerates monitors automatically for shared-edge awareness; callers that
+/// already have an up-to-date monitor slice can call
+/// [`place_window_with_monitors`].
+pub fn place_window(
+    hwnd: HWND,
+    target_visible: Rect,
+    monitor_work_area: Rect,
+    maximize: bool,
+) -> Result<PlacementResult, String> {
+    let monitors = enumerate_monitors();
+    place_window_with_monitors(hwnd, target_visible, monitor_work_area, &monitors, maximize)
+}
+
+/// Places `hwnd` cleanly at `target_visible` on the monitor whose work area is
+/// `monitor_work_area`, optionally maximizing it for `FULL`.
+///
 /// Handles:
 /// - Suppressing native DWM maximize/restore transitions via [`TransitionGuard`].
 /// - Unmaximizing via `SetWindowPlacement` (updating `rcNormalPosition` first
 ///   so the old floating rectangle never flashes) + `ShowWindow(SW_RESTORE)`.
 /// - Invisible border inset compensation (`DWMWA_EXTENDED_FRAME_BOUNDS`).
-/// - Mixed-DPI monitor crossings via two-pass inset verification.
+/// - Windows 11 1 px translucent outer border bleed compensation
+///   (`DWMWA_VISIBLE_FRAME_BORDER_THICKNESS`) on outer monitor edges, taskbar
+///   edges, and intra-monitor seams (never crossing shared inter-monitor edges).
+/// - Flush square corners on snapped halves/quarters (`DWMWCP_DONOTROUND`,
+///   restored on maximize/untile/shutdown; graceful no-op if unsupported).
+/// - Mixed-DPI monitor crossings via two-pass exact verification (`tolerance = 0`).
 /// - Minimum-size clamping via `core::geometry::grown_frame`.
 /// - Maximizing on the destination monitor when `maximize` is `true`.
-pub fn place_window(
+pub fn place_window_with_monitors(
     hwnd: HWND,
     target_visible: Rect,
     monitor_work_area: Rect,
+    monitors: &[MonitorRect],
     maximize: bool,
 ) -> Result<PlacementResult, String> {
     if !is_valid_window(hwnd) {
@@ -474,6 +731,7 @@ pub fn place_window(
     if maximize && was_maximized && !was_minimized {
         if let Some(cur) = visible_rect(hwnd) {
             if same_frame(cur, monitor_work_area, 3) {
+                restore_window_corners(hwnd);
                 return Ok(PlacementResult {
                     visible_rect: cur,
                     maximized: true,
@@ -482,6 +740,20 @@ pub fn place_window(
             }
         }
     }
+
+    // For snapped halves/quarters, push Windows 11's 1px translucent outer
+    // DWM border off outer screen edges, behind the taskbar, and across
+    // interior seams so solid app pixels sit 0px flush with zero wallpaper bleed.
+    let visible_border = if maximize {
+        0
+    } else {
+        visible_frame_border_thickness(hwnd)
+    };
+    let desired_visible = if maximize {
+        target_visible
+    } else {
+        flush_border_adjusted_rect(target_visible, monitor_work_area, monitors, visible_border)
+    };
 
     // Unmaximize / unminimize cleanly without flashing the old floating rect.
     if was_maximized || was_minimized {
@@ -501,7 +773,7 @@ pub fn place_window(
             if was_maximized {
                 est_insets.top = 0;
             }
-            let est_raw = compensate_for_insets(target_visible, est_insets);
+            let est_raw = compensate_for_insets(desired_visible, est_insets);
             wp.rcNormalPosition = screen_to_workspace_rect(est_raw);
             wp.showCmd = SW_SHOWNORMAL.0 as u32;
             let _ = unsafe { SetWindowPlacement(hwnd, &wp) };
@@ -513,9 +785,30 @@ pub fn place_window(
         }
     }
 
+    // Square corners on snapped halves/quarters to match native Win11 Snap and
+    // eliminate triangular corner wallpaper gaps; restore default corners on FULL.
+    if maximize {
+        restore_window_corners(hwnd);
+    } else {
+        let _ = set_snapped_corners(hwnd, true);
+    }
+
+    // Re-query border thickness after restore (maximized/minimized windows may
+    // report different border metrics until restored) and recompute desired rect.
+    let visible_border = if maximize {
+        0
+    } else {
+        visible_frame_border_thickness(hwnd)
+    };
+    let desired_visible = if maximize {
+        target_visible
+    } else {
+        flush_border_adjusted_rect(target_visible, monitor_work_area, monitors, visible_border)
+    };
+
     // Pass 1: apply compensated target rect.
     let insets1 = frame_insets(hwnd);
-    let raw1 = compensate_for_insets(target_visible, insets1);
+    let raw1 = compensate_for_insets(desired_visible, insets1);
     unsafe {
         SetWindowPos(
             hwnd,
@@ -529,13 +822,27 @@ pub fn place_window(
         .map_err(|e| format!("SetWindowPos (pass 1) failed: {e}"))?;
     }
 
-    // Pass 2 (mixed-DPI crossing verification): re-read frame insets and actual
-    // visible rect after landing on the target monitor. If DPI changed the
-    // border thickness or WM_DPICHANGED shifted the window, re-apply once.
+    // Pass 2 (mixed-DPI crossing & exact error-feedback verification):
+    // re-read frame insets, border thickness, and actual visible rect after
+    // landing on the target monitor. If DPI changed insets/border or actual
+    // visible bounds differ by even 1 px, re-apply once.
+    let visible_border2 = if maximize {
+        0
+    } else {
+        visible_frame_border_thickness(hwnd)
+    };
+    let desired_visible2 = if maximize {
+        target_visible
+    } else {
+        flush_border_adjusted_rect(target_visible, monitor_work_area, monitors, visible_border2)
+    };
     let insets2 = frame_insets(hwnd);
-    let mut actual_vis = visible_rect(hwnd).unwrap_or(target_visible);
-    if insets2 != insets1 || !same_frame(actual_vis, target_visible, 1) {
-        let raw2 = compensate_for_insets(target_visible, insets2);
+    let mut actual_vis = visible_rect(hwnd).unwrap_or(desired_visible2);
+    if insets2 != insets1
+        || desired_visible2 != desired_visible
+        || !same_frame(actual_vis, desired_visible2, 0)
+    {
+        let raw2 = compensate_for_insets(desired_visible2, insets2);
         let _ = unsafe {
             SetWindowPos(
                 hwnd,
@@ -547,7 +854,7 @@ pub fn place_window(
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             )
         };
-        actual_vis = visible_rect(hwnd).unwrap_or(target_visible);
+        actual_vis = visible_rect(hwnd).unwrap_or(desired_visible2);
     }
 
     // Maximize on the target monitor when FULL was requested.
@@ -566,17 +873,20 @@ pub fn place_window(
     // Detect minimum-size clamping and reposition using core::geometry::grown_frame
     // so the window stays pinned to its monitor edge(s) and grows inward.
     let mut min_size_clamped = false;
-    if actual_vis.width > target_visible.width + 3 || actual_vis.height > target_visible.height + 3
+    if actual_vis.width > desired_visible2.width + 3
+        || actual_vis.height > desired_visible2.height + 3
     {
         min_size_clamped = true;
-        if let Some(grown) = grown_frame(
-            target_visible,
-            monitor_work_area,
-            actual_vis.size(),
-        ) {
-            if !same_frame(actual_vis, grown, 1) {
+        if let Some(grown) = grown_frame(target_visible, monitor_work_area, actual_vis.size()) {
+            let grown_flush = flush_border_adjusted_rect(
+                grown,
+                monitor_work_area,
+                monitors,
+                visible_border2,
+            );
+            if !same_frame(actual_vis, grown_flush, 1) {
                 let insets3 = frame_insets(hwnd);
-                let raw3 = compensate_for_insets(grown, insets3);
+                let raw3 = compensate_for_insets(grown_flush, insets3);
                 let _ = unsafe {
                     SetWindowPos(
                         hwnd,
@@ -588,7 +898,7 @@ pub fn place_window(
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     )
                 };
-                actual_vis = visible_rect(hwnd).unwrap_or(grown);
+                actual_vis = visible_rect(hwnd).unwrap_or(grown_flush);
             }
         }
     }
@@ -668,5 +978,98 @@ mod tests {
             height: 1040,
         };
         assert!(!covers_rect(smaller, mon));
+    }
+
+    #[test]
+    fn flush_border_expands_all_four_edges_on_single_monitor() {
+        let mon = MonitorRect {
+            id: 1,
+            bounds: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1032),
+            scale_dpi: 96,
+            primary: true,
+        };
+        let left_half = Rect::new(0, 0, 960, 1032);
+        assert_eq!(
+            flush_border_adjusted_rect(left_half, mon.work_area, &[mon], 1),
+            Rect::new(-1, -1, 962, 1034)
+        );
+
+        let right_half = Rect::new(960, 0, 960, 1032);
+        assert_eq!(
+            flush_border_adjusted_rect(right_half, mon.work_area, &[mon], 1),
+            Rect::new(959, -1, 962, 1034)
+        );
+
+        // Zero border is a no-op; border > MAX is capped.
+        assert_eq!(
+            flush_border_adjusted_rect(left_half, mon.work_area, &[mon], 0),
+            left_half
+        );
+        assert_eq!(
+            flush_border_adjusted_rect(left_half, mon.work_area, &[mon], 10),
+            Rect::new(
+                -MAX_VISIBLE_BORDER_COMPENSATION_PX,
+                -MAX_VISIBLE_BORDER_COMPENSATION_PX,
+                960 + 2 * MAX_VISIBLE_BORDER_COMPENSATION_PX,
+                1032 + 2 * MAX_VISIBLE_BORDER_COMPENSATION_PX
+            )
+        );
+    }
+
+    #[test]
+    fn flush_border_never_bleeds_across_shared_inter_monitor_edge() {
+        let left_mon = MonitorRect {
+            id: 1,
+            bounds: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1032),
+            scale_dpi: 96,
+            primary: true,
+        };
+        let right_mon = MonitorRect {
+            id: 2,
+            bounds: Rect::new(1920, 0, 1920, 1080),
+            work_area: Rect::new(1920, 0, 1920, 1032),
+            scale_dpi: 96,
+            primary: false,
+        };
+        let monitors = [left_mon, right_mon];
+
+        // Right half on left monitor touches shared edge at x=1920 -> do NOT expand right.
+        let left_mon_right_half = Rect::new(960, 0, 960, 1032);
+        assert_eq!(
+            flush_border_adjusted_rect(left_mon_right_half, left_mon.work_area, &monitors, 1),
+            Rect::new(959, -1, 961, 1034)
+        );
+
+        // Left half on right monitor touches shared edge at x=1920 -> do NOT expand left.
+        let right_mon_left_half = Rect::new(1920, 0, 960, 1032);
+        assert_eq!(
+            flush_border_adjusted_rect(right_mon_left_half, right_mon.work_area, &monitors, 1),
+            Rect::new(1920, -1, 961, 1034)
+        );
+
+        // Bottom edge above a vertically stacked monitor still expands behind the
+        // taskbar (work_area.bottom = 1032 < bounds.bottom = 1080), while an
+        // edge without taskbar directly touching the lower monitor does not.
+        let top_mon = MonitorRect {
+            id: 10,
+            bounds: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1080),
+            scale_dpi: 96,
+            primary: true,
+        };
+        let bot_mon = MonitorRect {
+            id: 11,
+            bounds: Rect::new(0, 1080, 1920, 1080),
+            work_area: Rect::new(0, 1080, 1920, 1032),
+            scale_dpi: 96,
+            primary: false,
+        };
+        let bot_half_top_mon = Rect::new(0, 540, 1920, 540);
+        assert_eq!(
+            flush_border_adjusted_rect(bot_half_top_mon, top_mon.work_area, &[top_mon, bot_mon], 1),
+            Rect::new(-1, 539, 1922, 541)
+        );
     }
 }
