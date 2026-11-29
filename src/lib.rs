@@ -3,6 +3,7 @@
 //! documented, update-safe Win32/DWM APIs.
 
 pub mod animator;
+pub mod app;
 pub mod core;
 pub mod mouse;
 pub mod win32;

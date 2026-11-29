@@ -36,7 +36,11 @@ cargo build --release
 
 ```powershell
 # Run the snapping daemon (keyboard + 9-zone mouse snapping; also default when launched with no arguments)
-wws run
+wws run          # console CLI
+wwsw.exe run     # zero-console background daemon (used by logon task)
+
+# Gracefully stop any running wws/wwsw instance (restores corners & Windows snap settings)
+wws stop
 
 # Run with structured debug telemetry, safe animation, or optional SPI_SETWINARRANGING opt-out
 wws run --debug-log C:\temp\wws.jsonl
@@ -46,7 +50,7 @@ wws run --safe-animation
 wws run --keep-win-arranging  # keep Windows SPI_SETWINARRANGING enabled (disabled by default)
 wws run --no-mouse-snap
 
-# Register / remove logon scheduled task (use --elevated to snap Admin windows like Task Manager)
+# Register / remove logon scheduled task (prefers sibling wwsw.exe for zero-console startup; use --elevated to snap Admin windows like Task Manager)
 wws install
 wws install --elevated
 wws uninstall
