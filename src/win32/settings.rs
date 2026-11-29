@@ -128,12 +128,14 @@ impl SettingsBackend for Win32SettingsBackend {
         action: SYSTEM_PARAMETERS_INFO_ACTION,
         value: bool,
     ) -> Result<(), String> {
-        let pv = (value as usize) as *mut c_void;
+        // Legacy (< 0x1000) SPI_SET* boolean actions (SPI_SETWINARRANGING 0x0083,
+        // SPI_SETSNAPSIZING 0x008F, SPI_SETDOCKMOVING 0x0091) read the boolean
+        // from `uiParam` with `pvParam = None`.
         unsafe {
             SystemParametersInfoW(
                 action,
-                0,
-                Some(pv),
+                u32::from(value),
+                None,
                 SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
             )
             .map_err(|e| format!("SystemParametersInfoW(set {:?}={value}) failed: {e}", action.0))
