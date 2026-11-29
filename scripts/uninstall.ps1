@@ -1,14 +1,17 @@
 <#
 .SYNOPSIS
-    Uninstalls WindowsWindowSnapping (wws.exe), restores native Windows snap settings, and removes its logon task.
+    Uninstalls WindowsWindowSnapping (wws.exe + wwsw.exe), restores native Windows snap settings, and removes its logon task.
 
 .DESCRIPTION
-    1. Stops any running `wws` process.
+    1. Gracefully stops any running `wwsw` / `wws` process (sending `wws stop`
+       and `CloseMainWindow` first so snapped corners & Windows snap settings
+       restore cleanly, with `Stop-Process -Force` fallback).
     2. Runs `wws.exe restore-settings` so Windows native Snap / SPI / Explorer
        settings are restored cleanly from saved-settings.json.
     3. Runs `wws.exe uninstall` (and cleans up any residual WindowsWindowSnapping
        scheduled task via schtasks.exe if still present).
-    4. Removes `wws.exe` and (unless -KeepConfig is passed) the install directory.
+    4. Removes `wws.exe`, `wwsw.exe`, and (unless -KeepConfig is passed) the
+       install directory if empty.
 
 .EXAMPLE
     .\scripts\uninstall.ps1
@@ -26,13 +29,46 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $installedExe = Join-Path $InstallDir "wws.exe"
+$installedGuiExe = Join-Path $InstallDir "wwsw.exe"
 
-# 1. Stop any running wws process
-$running = Get-Process -Name "wws" -ErrorAction SilentlyContinue
-if ($running) {
-    Write-Host "[wws-uninstall] Stopping running wws process(es)..."
-    $running | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 400
+# 1. Gracefully stop any running wwsw/wws process
+$running = @(Get-Process -Name "wwsw", "wws" -ErrorAction SilentlyContinue)
+if ($running.Count -gt 0) {
+    Write-Host "[wws-uninstall] Gracefully stopping running wws/wwsw process(es)..."
+    if (Test-Path -LiteralPath $installedExe) {
+        try {
+            $null = & $installedExe stop 2>$null
+        }
+        catch {
+            # Ignore if older CLI build does not implement `stop`.
+        }
+    }
+
+    foreach ($p in $running) {
+        try {
+            if (-not $p.HasExited) {
+                $null = $p.CloseMainWindow()
+            }
+        }
+        catch {
+            # Process may have already exited.
+        }
+    }
+
+    $deadline = (Get-Date).AddMilliseconds(1800)
+    while ((Get-Date) -lt $deadline) {
+        if (@(Get-Process -Name "wwsw", "wws" -ErrorAction SilentlyContinue).Count -eq 0) {
+            break
+        }
+        Start-Sleep -Milliseconds 150
+    }
+
+    $stillRunning = @(Get-Process -Name "wwsw", "wws" -ErrorAction SilentlyContinue)
+    if ($stillRunning.Count -gt 0) {
+        Write-Host "[wws-uninstall] Force-stopping remaining wws/wwsw process(es)..."
+        $stillRunning | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 300
+    }
 }
 
 # 2. Restore Windows snap settings and unregister logon task via wws.exe if present
@@ -66,15 +102,17 @@ foreach ($tn in $taskNames) {
     }
 }
 
-# 4. Remove binary (and install directory unless -KeepConfig)
-if (Test-Path -LiteralPath $installedExe) {
-    Remove-Item -LiteralPath $installedExe -Force
-    Write-Host "[wws-uninstall] Removed $installedExe"
+# 4. Remove binaries (and install directory unless -KeepConfig)
+foreach ($binPath in @($installedGuiExe, $installedExe)) {
+    if (Test-Path -LiteralPath $binPath) {
+        Remove-Item -LiteralPath $binPath -Force
+        Write-Host "[wws-uninstall] Removed $binPath"
+    }
 }
 
 if (-not $KeepConfig -and (Test-Path -LiteralPath $InstallDir)) {
-    $remaining = Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
-    if (-not $remaining -or ($remaining.Count -eq 0)) {
+    $remaining = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
+    if ($remaining.Count -eq 0) {
         Remove-Item -LiteralPath $InstallDir -Force
         Write-Host "[wws-uninstall] Removed empty directory $InstallDir"
     }
