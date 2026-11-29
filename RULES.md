@@ -107,7 +107,7 @@ Dragging a resizable window to the edges or corners of a monitor work area previ
 
 Mouse snapping behaviour:
 
-- Shared edges between adjacent monitors use a tighter activation margin and a short dwell threshold so dragging a window casually across monitors does not false-trigger a snap.
+- Shared edges between adjacent monitors use a generous activation strip with a short dwell threshold so snapping along a shared seam is easy without false-triggering when dragging a window casually across monitors.
 - Dragging a cursor onto a taskbar strip adjacent to the work area still activates that edge or corner.
 - Dragging an already-snapped window beyond the drag-out threshold restores its pre-snap `untiled_rect`, horizontally anchored proportionally under the cursor and preserving vertical titlebar grab offset.
 - A mouse-snapped window starts a fresh keyboard sequence on the next `Win+Arrow`; its first arrow selects a half rather than inferring prior keyboard history.

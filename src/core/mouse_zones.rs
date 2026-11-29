@@ -97,9 +97,9 @@ impl Default for ZoneConfig {
     fn default() -> Self {
         Self {
             edge_margin_px: 16,
-            shared_edge_margin_px: 8,
+            shared_edge_margin_px: 28,
             corner_size_px: 120,
-            shared_edge_dwell_ms: 180,
+            shared_edge_dwell_ms: 130,
             drag_out_threshold_px: 16,
         }
     }
