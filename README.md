@@ -8,10 +8,10 @@ Ubuntu-style keyboard (`Win+Arrow`) and mouse window snapping with smooth DWM re
 
 Re-running the installer automatically **updates an existing installation in place** (stops the running daemon, replaces the binaries atomically, refreshes the logon task and shortcuts, and restarts `wwsw.exe`).
 
-- **From a local clone (easiest, zero-console GUI):** double-click **`Install.vbs`** in File Explorer (shows a clean progress window + single UAC prompt with no CMD/PowerShell windows; `install.cmd` also launches the GUI when double-clicked or accepts CLI flags like `.\install.cmd -Standard`).
+- **From a local clone (easiest, zero-console GUI):** double-click **`Install.vbs`** in File Explorer (shows a clean progress window + single UAC prompt with no CMD/PowerShell windows; CLI options live in `installer\install.cmd` / `installer\install.ps1`, e.g. `.\installer\install.cmd -Standard`).
 - **From any Windows PC (one-line PowerShell):**
   ```powershell
-  irm https://raw.githubusercontent.com/NathanJMF/WindowsWindowSnapping/main/scripts/web-install.ps1 | iex
+  irm https://raw.githubusercontent.com/NathanJMF/WindowsWindowSnapping/main/installer/web-install.ps1 | iex
   ```
 
 What the installer does automatically:
@@ -30,7 +30,7 @@ What the installer does automatically:
 Pick whichever is easiest — all three run the exact same clean teardown:
 - **Windows Settings → Apps → Installed Apps → Windows Window Snapping → Uninstall**
 - **Start Menu → Windows Window Snapping → Uninstall Windows Window Snapping**
-- Double-click **`Uninstall.vbs`** (zero-console GUI) or run `.\uninstall.cmd` / `.\scripts\uninstall.ps1`
+- Double-click **`Uninstall.vbs`** (zero-console GUI) or run `.\installer\uninstall.cmd` / `.\installer\uninstall.ps1`
 
 What the uninstaller does automatically:
 1. Auto-detects the install directory and auto-elevates via UAC if needed to stop an elevated daemon, remove its logon task, and delete Program Files binaries.
@@ -103,12 +103,12 @@ wws restore-settings
 ## Script Options
 
 ```powershell
-.\scripts\install.ps1                   # default: smart build + UAC elevated install/update in Program Files + Apps entry + Start Menu + PATH + start now
-.\scripts\install.ps1 -Standard         # non-elevated per-user install in LocalAppData (no UAC prompt)
-.\scripts\install.ps1 -NoStart          # install without starting immediately
-.\scripts\install.ps1 -ForceBuild       # always run cargo build --release
-.\scripts\uninstall.ps1                 # auto-elevates if needed, restores settings, removes everything cleanly
-.\scripts\uninstall.ps1 -KeepConfig     # keep any extra files in install directory
+.\installer\install.ps1                   # default: smart build + UAC elevated install/update in Program Files + Apps entry + Start Menu + PATH + start now
+.\installer\install.ps1 -Standard         # non-elevated per-user install in LocalAppData (no UAC prompt)
+.\installer\install.ps1 -NoStart          # install without starting immediately
+.\installer\install.ps1 -ForceBuild       # always run cargo build --release
+.\installer\uninstall.ps1                 # auto-elevates if needed, restores settings, removes everything cleanly
+.\installer\uninstall.ps1 -KeepConfig     # keep any extra files in install directory
 ```
 
 ## Hyper-V Windows 11 VM Test Workflow

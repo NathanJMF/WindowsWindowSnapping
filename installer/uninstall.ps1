@@ -27,8 +27,8 @@
        CLI and Settings -> Apps entry and exits non-zero.
 
 .EXAMPLE
-    .\scripts\uninstall.ps1
-    .\scripts\uninstall.ps1 -KeepConfig
+    .\installer\uninstall.ps1
+    .\installer\uninstall.ps1 -KeepConfig
 #>
 
 [CmdletBinding()]
@@ -44,7 +44,7 @@ param(
     # Internal: SID of the interactive user who launched UAC elevation.
     [string]$InitiatingUserSid = "",
 
-    # Internal: optional named pipe for streaming structured progress updates to scripts/installer-ui.ps1.
+    # Internal: optional named pipe for streaming structured progress updates to installer/installer-ui.ps1.
     [string]$ProgressPipe = "",
 
     [switch]$PauseOnExit

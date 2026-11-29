@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     Presents a clean, dark/light-theme-aware progress window while driving
-    scripts/install.ps1 or scripts/uninstall.ps1 cleanly without any flashing
+    installer/install.ps1 or installer/uninstall.ps1 cleanly without any flashing
     CMD or PowerShell console windows. Only the standard Windows UAC prompt is
     shown when Administrator elevation is required.
 #>

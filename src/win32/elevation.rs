@@ -479,7 +479,7 @@ pub fn install_logon_task(exe_path: &Path, elevated: bool) -> Result<(), String>
         let cleaned = strip_verbatim_prefix(&canonical);
         is_admin_write_protected_path(&cleaned).map_err(|reason| {
             format!(
-                "refusing to register an elevated (HighestAvailable) logon task for '{}': {reason}. Install into %ProgramFiles%\\WindowsWindowSnapping (via install.cmd) or omit --elevated for a standard per-user task.",
+                "refusing to register an elevated (HighestAvailable) logon task for '{}': {reason}. Install into %ProgramFiles%\\WindowsWindowSnapping (via Install.vbs) or omit --elevated for a standard per-user task.",
                 cleaned.display()
             )
         })?;

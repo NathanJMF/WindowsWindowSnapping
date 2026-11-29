@@ -5,11 +5,11 @@
 .DESCRIPTION
     Run directly from PowerShell on any Windows 10/11 PC to install or update
     in place:
-        irm https://raw.githubusercontent.com/NathanJMF/WindowsWindowSnapping/main/scripts/web-install.ps1 | iex
+        irm https://raw.githubusercontent.com/NathanJMF/WindowsWindowSnapping/main/installer/web-install.ps1 | iex
 
     Downloads the latest GitHub Release zip (if published) — zero Rust toolchain
     required — or falls back to cloning and building from source with `git` +
-    `cargo`, then invokes `scripts/install.ps1` to install or update in place,
+    `cargo`, then invokes `installer/install.ps1` to install or update in place,
     register the elevated logon task + Settings -> Apps entry + Start Menu
     shortcuts, and start `wwsw.exe` immediately.
 #>
@@ -102,7 +102,7 @@ param(
             throw "git clone failed with exit code $LASTEXITCODE."
         }
 
-        $installPs1 = Join-Path $srcDir "scripts\install.ps1"
+        $installPs1 = Join-Path $srcDir "installer\install.ps1"
         $argsList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $installPs1)
         if ($UseStandard) { $argsList += "-Standard" }
         if ($SkipStart) { $argsList += "-NoStart" }

@@ -29,9 +29,9 @@
        (unless -NoStart is passed).
 
 .EXAMPLE
-    .\scripts\install.ps1
-    .\scripts\install.ps1 -Standard
-    .\scripts\install.ps1 -NoBuild -NoStart
+    .\installer\install.ps1
+    .\installer\install.ps1 -Standard
+    .\installer\install.ps1 -NoBuild -NoStart
 #>
 
 [CmdletBinding()]
@@ -72,10 +72,10 @@ param(
     # Internal: SID of the interactive user who launched UAC elevation (guards against separate-admin UAC mismatch).
     [string]$InitiatingUserSid = "",
 
-    # Internal: optional named pipe for streaming structured progress updates to scripts/installer-ui.ps1.
+    # Internal: optional named pipe for streaming structured progress updates to installer/installer-ui.ps1.
     [string]$ProgressPipe = "",
 
-    # Internal: pause at end when invoked via double-clicked install.cmd.
+    # Internal: pause at end when invoked via double-clicked installer/install.cmd.
     [switch]$PauseOnExit
 )
 
@@ -676,7 +676,7 @@ try {
 
     # Guardrail: refuse -Standard install when an elevated install is already active (even if launched from an Admin prompt).
     if (-not $useElevated -and (Test-HasExistingElevatedInstall)) {
-        throw "An elevated WindowsWindowSnapping installation is currently active. Run install.cmd (elevated) to update it in place, or run uninstall.cmd first before switching to -Standard."
+        throw "An elevated WindowsWindowSnapping installation is currently active. Run Install.vbs (elevated) to update it in place, or run Uninstall.vbs first before switching to -Standard."
     }
 
     # 1. Build release binaries as the normal user BEFORE any UAC elevation
@@ -753,7 +753,7 @@ try {
     if ($InitiatingUserSid) {
         $currentSid = Get-CurrentUserSid
         if (-not $currentSid.Equals($InitiatingUserSid, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Elevated installation ran under a different Windows account than the interactive desktop user. To install elevated, elevate with your own Administrator account; otherwise run '.\scripts\install.ps1 -Standard' for a per-user install."
+            throw "Elevated installation ran under a different Windows account than the interactive desktop user. To install elevated, elevate with your own Administrator account; otherwise run '.\installer\install.ps1 -Standard' for a per-user install."
         }
     }
 
