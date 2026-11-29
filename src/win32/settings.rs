@@ -301,17 +301,19 @@ impl SettingsBackend for Win32SettingsBackend {
     }
 
     fn broadcast_setting_change(&self) {
-        let area = to_wide("TraySettings");
-        unsafe {
-            let _ = SendMessageTimeoutW(
-                HWND_BROADCAST,
-                WM_SETTINGCHANGE,
-                WPARAM(0),
-                LPARAM(area.as_ptr() as isize),
-                SMTO_ABORTIFHUNG,
-                500,
-                None,
-            );
+        for area_name in ["WindowArrangement", "TraySettings"] {
+            let area = to_wide(area_name);
+            unsafe {
+                let _ = SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    WPARAM(0),
+                    LPARAM(area.as_ptr() as isize),
+                    SMTO_ABORTIFHUNG,
+                    500,
+                    None,
+                );
+            }
         }
     }
 }
