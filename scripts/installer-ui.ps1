@@ -1,0 +1,1011 @@
+﻿<#
+.SYNOPSIS
+    Zero-console Windows 11 GUI installer, updater, and uninstaller for
+    WindowsWindowSnapping.
+
+.DESCRIPTION
+    Presents a clean, dark/light-theme-aware progress window while driving
+    scripts/install.ps1 or scripts/uninstall.ps1 cleanly without any flashing
+    CMD or PowerShell console windows. Only the standard Windows UAC prompt is
+    shown when Administrator elevation is required.
+#>
+
+[CmdletBinding()]
+param(
+    [ValidateSet("Install", "Uninstall")]
+    [string]$Mode = "Install",
+
+    [string]$InstallDir = "",
+
+    [switch]$Standard,
+
+    [switch]$ForceBuild,
+
+    [switch]$NoBuild,
+
+    [switch]$NoStart,
+
+    [switch]$KeepConfig
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+Add-Type -AssemblyName System.Core
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+# Native Win32/DWM helpers for Per-Monitor DPI V2, dark titlebar, and custom double-buffered progress bar.
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing @'
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+public static class WwsUiNative {
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmGetColorizationColor(out uint color, out bool opaque);
+
+    public static void EnablePerMonitorDpi() {
+        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
+    }
+
+    public static void ApplyDarkTitleBar(IntPtr hwnd, bool dark) {
+        int val = dark ? 1 : 0;
+        try { DwmSetWindowAttribute(hwnd, 20, ref val, 4); } catch { }
+        try { DwmSetWindowAttribute(hwnd, 19, ref val, 4); } catch { }
+    }
+
+    public static Color GetAccentColor() {
+        try {
+            uint c; bool op;
+            if (DwmGetColorizationColor(out c, out op) == 0 && c != 0) {
+                int r = (int)((c >> 16) & 0xFF);
+                int g = (int)((c >> 8) & 0xFF);
+                int b = (int)(c & 0xFF);
+                if (r + g + b >= 90) return Color.FromArgb(255, r, g, b);
+            }
+        } catch { }
+        return Color.FromArgb(255, 0, 120, 212);
+    }
+}
+
+public class WwsProgressBar : Control {
+    private float _value = 0f;
+    private float _displayValue = 0f;
+    private bool _indeterminate = false;
+    private float _marqueePos = 0f;
+    public Color TrackColor { get; set; }
+    public Color FillColor { get; set; }
+
+    public WwsProgressBar() {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        TrackColor = Color.FromArgb(255, 52, 52, 56);
+        FillColor = Color.FromArgb(255, 0, 120, 212);
+    }
+
+    public float Value {
+        get { return _value; }
+        set {
+            _value = Math.Max(0f, Math.Min(100f, value));
+            Invalidate();
+        }
+    }
+
+    public bool Indeterminate {
+        get { return _indeterminate; }
+        set {
+            _indeterminate = value;
+            Invalidate();
+        }
+    }
+
+    public void TickAnimation() {
+        bool dirty = false;
+        if (_indeterminate) {
+            _marqueePos += 0.028f;
+            if (_marqueePos > 1.35f) _marqueePos = -0.35f;
+            dirty = true;
+        }
+        float diff = _value - _displayValue;
+        if (Math.Abs(diff) > 0.15f) {
+            _displayValue += diff * 0.22f;
+            dirty = true;
+        } else if (_displayValue != _value) {
+            _displayValue = _value;
+            dirty = true;
+        }
+        if (dirty) Invalidate();
+    }
+
+    private static GraphicsPath RoundedRect(RectangleF r, float radius) {
+        GraphicsPath p = new GraphicsPath();
+        float d = Math.Min(radius * 2f, Math.Min(r.Width, r.Height));
+        if (d <= 0.5f) {
+            p.AddRectangle(r);
+            return p;
+        }
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        RectangleF bounds = new RectangleF(0f, 0f, Width - 1f, Height - 1f);
+        float radius = Height / 2f;
+
+        using (GraphicsPath trackPath = RoundedRect(bounds, radius))
+        using (SolidBrush trackBrush = new SolidBrush(TrackColor)) {
+            g.FillPath(trackBrush, trackPath);
+            g.SetClip(trackPath);
+
+            if (_indeterminate) {
+                float segW = Math.Max(Height * 2.5f, Width * 0.30f);
+                float segX = _marqueePos * Width;
+                RectangleF seg = new RectangleF(segX, 0f, segW, Height - 1f);
+                using (GraphicsPath segPath = RoundedRect(seg, radius))
+                using (SolidBrush fillBrush = new SolidBrush(FillColor)) {
+                    g.FillPath(fillBrush, segPath);
+                }
+            } else if (_displayValue > 0.2f) {
+                float fillW = Math.Max(Height, (Width - 1f) * (_displayValue / 100f));
+                RectangleF fillRect = new RectangleF(0f, 0f, Math.Min(Width - 1f, fillW), Height - 1f);
+                using (GraphicsPath fillPath = RoundedRect(fillRect, radius))
+                using (SolidBrush fillBrush = new SolidBrush(FillColor)) {
+                    g.FillPath(fillBrush, fillPath);
+                }
+            }
+            g.ResetClip();
+        }
+    }
+}
+'@
+
+[WwsUiNative]::EnablePerMonitorDpi()
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+function Test-UseLightTheme {
+    try {
+        $val = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "AppsUseLightTheme" -ErrorAction Stop).AppsUseLightTheme
+        return ($val -eq 1)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Test-IsElevated {
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-CurrentUserSid {
+    return [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+}
+
+function Test-NeedsCargoBuild {
+    param([string]$Root)
+    $releaseCli = Join-Path $Root "target\release\wws.exe"
+    $releaseGui = Join-Path $Root "target\release\wwsw.exe"
+    if (-not (Test-Path -LiteralPath $releaseCli) -or -not (Test-Path -LiteralPath $releaseGui)) {
+        return $true
+    }
+    $oldestExe = [Math]::Min((Get-Item -LiteralPath $releaseCli).LastWriteTimeUtc.Ticks, (Get-Item -LiteralPath $releaseGui).LastWriteTimeUtc.Ticks)
+    $watchFiles = @()
+    foreach ($f in @("Cargo.toml", "Cargo.lock")) {
+        $p = Join-Path $Root $f
+        if (Test-Path -LiteralPath $p) { $watchFiles += Get-Item -LiteralPath $p }
+    }
+    $srcDir = Join-Path $Root "src"
+    if (Test-Path -LiteralPath $srcDir) {
+        $watchFiles += Get-ChildItem -LiteralPath $srcDir -Recurse -File -Filter "*.rs" -ErrorAction SilentlyContinue
+    }
+    foreach ($wf in $watchFiles) {
+        if ($wf.LastWriteTimeUtc.Ticks -gt $oldestExe) { return $true }
+    }
+    return $false
+}
+
+function Test-NeedsElevationForUninstall {
+    param([string]$TargetDir)
+    if (Test-IsElevated) { return $false }
+
+    try {
+        $pfRoot = [System.IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\')
+        if ($TargetDir) {
+            $norm = [System.IO.Path]::GetFullPath($TargetDir).TrimEnd('\')
+            if ($norm.StartsWith("$pfRoot\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                return $true
+            }
+        }
+    }
+    catch { }
+
+    try {
+        $svc = New-Object -ComObject Schedule.Service
+        $svc.Connect()
+        $folder = $svc.GetFolder("\")
+        foreach ($tn in @("WindowsWindowSnapping", "WindowsWindowSnapping-Elevated")) {
+            try {
+                $t = $folder.GetTask($tn)
+                if ($t.Xml -match '<RunLevel>\s*HighestAvailable\s*</RunLevel>') { return $true }
+            }
+            catch {
+                if ($_.Exception.HResult -eq -2147024891) { return $true }
+            }
+        }
+    }
+    catch { }
+
+    return $false
+}
+
+function Resolve-ScriptPaths {
+    $scriptDir = $PSScriptRoot
+    $installPs1 = Join-Path $scriptDir "install.ps1"
+    $uninstallPs1 = Join-Path $scriptDir "uninstall.ps1"
+    $repoRoot = ""
+    if (Test-Path -LiteralPath (Join-Path (Split-Path -Path $scriptDir -Parent) "Cargo.toml")) {
+        $repoRoot = (Resolve-Path -LiteralPath (Split-Path -Path $scriptDir -Parent)).Path
+    }
+    elseif (Test-Path -LiteralPath (Join-Path $scriptDir "Cargo.toml")) {
+        $repoRoot = $scriptDir
+    }
+    return [PSCustomObject]@{
+        ScriptDir    = $scriptDir
+        InstallPs1   = $installPs1
+        UninstallPs1 = $uninstallPs1
+        RepoRoot     = $repoRoot
+    }
+}
+
+$paths = Resolve-ScriptPaths
+$psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+$isLight = Test-UseLightTheme
+$accentColor = [WwsUiNative]::GetAccentColor()
+
+# Theme palette matching Windows 11 Mica/Fluent surface colors.
+if ($isLight) {
+    $bgColor = [System.Drawing.Color]::FromArgb(255, 249, 249, 249)
+    $panelColor = [System.Drawing.Color]::FromArgb(255, 240, 240, 243)
+    $fgColor = [System.Drawing.Color]::FromArgb(255, 24, 24, 27)
+    $mutedColor = [System.Drawing.Color]::FromArgb(255, 96, 96, 104)
+    $trackColor = [System.Drawing.Color]::FromArgb(255, 224, 224, 228)
+    $btnBg = [System.Drawing.Color]::FromArgb(255, 236, 236, 240)
+    $btnBorder = [System.Drawing.Color]::FromArgb(255, 206, 206, 212)
+    $logBg = [System.Drawing.Color]::FromArgb(255, 255, 255, 255)
+    $successColor = [System.Drawing.Color]::FromArgb(255, 16, 124, 16)
+    $errorColor = [System.Drawing.Color]::FromArgb(255, 196, 43, 28)
+}
+else {
+    $bgColor = [System.Drawing.Color]::FromArgb(255, 32, 32, 34)
+    $panelColor = [System.Drawing.Color]::FromArgb(255, 40, 40, 44)
+    $fgColor = [System.Drawing.Color]::FromArgb(255, 244, 244, 246)
+    $mutedColor = [System.Drawing.Color]::FromArgb(255, 166, 166, 174)
+    $trackColor = [System.Drawing.Color]::FromArgb(255, 58, 58, 64)
+    $btnBg = [System.Drawing.Color]::FromArgb(255, 50, 50, 56)
+    $btnBorder = [System.Drawing.Color]::FromArgb(255, 72, 72, 80)
+    $logBg = [System.Drawing.Color]::FromArgb(255, 24, 24, 26)
+    $successColor = [System.Drawing.Color]::FromArgb(255, 76, 195, 138)
+    $errorColor = [System.Drawing.Color]::FromArgb(255, 240, 113, 103)
+}
+
+$isUpdate = $false
+if ($Mode -eq "Install") {
+    $pfDir = Join-Path $env:ProgramFiles "WindowsWindowSnapping"
+    $localDir = Join-Path $env:LOCALAPPDATA "WindowsWindowSnapping"
+    if ((Test-Path -LiteralPath (Join-Path $pfDir "wws.exe")) -or (Test-Path -LiteralPath (Join-Path $localDir "wws.exe"))) {
+        $isUpdate = $true
+    }
+}
+
+$windowTitle = if ($Mode -eq "Uninstall") {
+    "Uninstall Windows Window Snapping"
+}
+elseif ($isUpdate) {
+    "Update Windows Window Snapping"
+}
+else {
+    "Install Windows Window Snapping"
+}
+
+$headerSubtitle = if ($Mode -eq "Uninstall") {
+    "Removing background service and restoring native Windows snapping"
+}
+elseif ($isUpdate) {
+    "Updating existing installation in place"
+}
+else {
+    "Ubuntu-style keyboard & mouse window snapping for Windows"
+}
+
+# Build clean DPI-scaled WinForms window.
+$form = New-Object System.Windows.Forms.Form
+$form.Text = $windowTitle
+$form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
+$form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
+$form.ClientSize = New-Object System.Drawing.Size(492, 204)
+$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+$form.MaximizeBox = $false
+$form.MinimizeBox = $true
+$form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+$form.BackColor = $bgColor
+$form.ForeColor = $fgColor
+$form.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+
+$collapsedHeight = 204
+$expandedHeight = 368
+
+$lblTitle = New-Object System.Windows.Forms.Label
+$lblTitle.Text = "Windows Window Snapping"
+$lblTitle.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 13.5)
+$lblTitle.ForeColor = $fgColor
+$lblTitle.AutoSize = $true
+$lblTitle.Location = New-Object System.Drawing.Point(24, 20)
+$form.Controls.Add($lblTitle)
+
+$lblSubtitle = New-Object System.Windows.Forms.Label
+$lblSubtitle.Text = $headerSubtitle
+$lblSubtitle.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+$lblSubtitle.ForeColor = $mutedColor
+$lblSubtitle.AutoSize = $true
+$lblSubtitle.Location = New-Object System.Drawing.Point(25, 48)
+$form.Controls.Add($lblSubtitle)
+
+$lblStatus = New-Object System.Windows.Forms.Label
+$lblStatus.Text = "Preparing..."
+$lblStatus.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+$lblStatus.ForeColor = $fgColor
+$lblStatus.AutoSize = $false
+$lblStatus.Size = New-Object System.Drawing.Size(392, 22)
+$lblStatus.Location = New-Object System.Drawing.Point(25, 86)
+$form.Controls.Add($lblStatus)
+
+$lblPercent = New-Object System.Windows.Forms.Label
+$lblPercent.Text = ""
+$lblPercent.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 9)
+$lblPercent.ForeColor = $mutedColor
+$lblPercent.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+$lblPercent.Size = New-Object System.Drawing.Size(52, 22)
+$lblPercent.Location = New-Object System.Drawing.Point(416, 86)
+$form.Controls.Add($lblPercent)
+
+$progressBar = New-Object WwsProgressBar
+$progressBar.Location = New-Object System.Drawing.Point(25, 114)
+$progressBar.Size = New-Object System.Drawing.Size(442, 8)
+$progressBar.TrackColor = $trackColor
+$progressBar.FillColor = $accentColor
+$progressBar.Indeterminate = $true
+$form.Controls.Add($progressBar)
+
+$lblHint = New-Object System.Windows.Forms.Label
+$lblHint.Text = ""
+$lblHint.Font = New-Object System.Drawing.Font("Segoe UI", 8.5)
+$lblHint.ForeColor = $mutedColor
+$lblHint.AutoSize = $false
+$lblHint.Size = New-Object System.Drawing.Size(442, 18)
+$lblHint.Location = New-Object System.Drawing.Point(25, 130)
+$form.Controls.Add($lblHint)
+
+$btnDetails = New-Object System.Windows.Forms.Button
+$btnDetails.Text = "Show details"
+$btnDetails.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnDetails.FlatAppearance.BorderColor = $btnBorder
+$btnDetails.FlatAppearance.BorderSize = 1
+$btnDetails.BackColor = $btnBg
+$btnDetails.ForeColor = $fgColor
+$btnDetails.Font = New-Object System.Drawing.Font("Segoe UI", 8.5)
+$btnDetails.Size = New-Object System.Drawing.Size(102, 28)
+$btnDetails.Location = New-Object System.Drawing.Point(25, 158)
+$btnDetails.Cursor = [System.Windows.Forms.Cursors]::Hand
+$form.Controls.Add($btnDetails)
+
+$btnRetry = New-Object System.Windows.Forms.Button
+$btnRetry.Text = "Retry"
+$btnRetry.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnRetry.FlatAppearance.BorderColor = $btnBorder
+$btnRetry.FlatAppearance.BorderSize = 1
+$btnRetry.BackColor = $btnBg
+$btnRetry.ForeColor = $fgColor
+$btnRetry.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+$btnRetry.Size = New-Object System.Drawing.Size(84, 30)
+$btnRetry.Location = New-Object System.Drawing.Point(282, 157)
+$btnRetry.Visible = $false
+$btnRetry.Cursor = [System.Windows.Forms.Cursors]::Hand
+$form.Controls.Add($btnRetry)
+
+$btnClose = New-Object System.Windows.Forms.Button
+$btnClose.Text = "Working..."
+$btnClose.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnClose.FlatAppearance.BorderColor = $btnBorder
+$btnClose.FlatAppearance.BorderSize = 1
+$btnClose.BackColor = $btnBg
+$btnClose.ForeColor = $mutedColor
+$btnClose.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 9)
+$btnClose.Size = New-Object System.Drawing.Size(92, 30)
+$btnClose.Location = New-Object System.Drawing.Point(375, 157)
+$btnClose.Enabled = $false
+$btnClose.Cursor = [System.Windows.Forms.Cursors]::Hand
+$form.Controls.Add($btnClose)
+
+$txtLog = New-Object System.Windows.Forms.TextBox
+$txtLog.Multiline = $true
+$txtLog.ReadOnly = $true
+$txtLog.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
+$txtLog.WordWrap = $true
+$txtLog.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$txtLog.BackColor = $logBg
+$txtLog.ForeColor = $mutedColor
+$txtLog.Font = New-Object System.Drawing.Font("Consolas", 8.5)
+$txtLog.Location = New-Object System.Drawing.Point(25, 202)
+$txtLog.Size = New-Object System.Drawing.Size(442, 148)
+$txtLog.Visible = $false
+$form.Controls.Add($txtLog)
+
+$script:DetailsExpanded = $false
+$script:IsRunning = $false
+$script:LastErrorMsg = ""
+
+function Set-DetailsExpanded {
+    param([bool]$Expanded)
+    $script:DetailsExpanded = $Expanded
+    $txtLog.Visible = $Expanded
+    $btnDetails.Text = if ($Expanded) { "Hide details" } else { "Show details" }
+    $scaleY = $form.CurrentAutoScaleDimensions.Height / 96.0
+    $targetH = if ($Expanded) { [int][Math]::Round($expandedHeight * $scaleY) } else { [int][Math]::Round($collapsedHeight * $scaleY) }
+    $form.ClientSize = New-Object System.Drawing.Size($form.ClientSize.Width, $targetH)
+}
+
+function Append-UiLog {
+    param([string]$Line)
+    if (-not $Line) { return }
+    $ts = (Get-Date).ToString("HH:mm:ss")
+    if ($txtLog.TextLength -gt 0) {
+        $txtLog.AppendText("`r`n[$ts] $Line")
+    }
+    else {
+        $txtLog.AppendText("[$ts] $Line")
+    }
+}
+
+function Set-UiProgress {
+    param(
+        [int]$Percent = -1,
+        [string]$Status = "",
+        [string]$Hint = "",
+        [bool]$Indeterminate = $false
+    )
+    if ($Status) { $lblStatus.Text = $Status }
+    if ($PSBoundParameters.ContainsKey("Hint")) { $lblHint.Text = $Hint }
+    $progressBar.Indeterminate = $Indeterminate
+    if ($Indeterminate) {
+        $lblPercent.Text = ""
+    }
+    elseif ($Percent -ge 0) {
+        $progressBar.Value = $Percent
+        $lblPercent.Text = "$Percent%"
+    }
+}
+
+function Set-UiComplete {
+    param(
+        [bool]$Success,
+        [string]$StatusText,
+        [string]$HintText = ""
+    )
+    $script:IsRunning = $false
+    $progressBar.Indeterminate = $false
+    $progressBar.Value = 100
+    $lblPercent.Text = if ($Success) { "100%" } else { "" }
+    $lblStatus.Text = $StatusText
+    $lblHint.Text = $HintText
+
+    if ($Success) {
+        $progressBar.FillColor = $successColor
+        $lblStatus.ForeColor = $successColor
+        $btnClose.Text = "Done"
+        $btnClose.BackColor = $accentColor
+        $btnClose.ForeColor = [System.Drawing.Color]::White
+        $btnClose.FlatAppearance.BorderColor = $accentColor
+        $btnClose.Enabled = $true
+        $btnRetry.Visible = $false
+        $form.AcceptButton = $btnClose
+    }
+    else {
+        $progressBar.FillColor = $errorColor
+        $lblStatus.ForeColor = $errorColor
+        $btnClose.Text = "Close"
+        $btnClose.BackColor = $btnBg
+        $btnClose.ForeColor = $fgColor
+        $btnClose.FlatAppearance.BorderColor = $btnBorder
+        $btnClose.Enabled = $true
+        $btnRetry.Visible = $true
+        $form.AcceptButton = $btnRetry
+        if (-not $script:DetailsExpanded) {
+            Set-DetailsExpanded -Expanded $true
+        }
+    }
+}
+
+$btnDetails.Add_Click({
+    Set-DetailsExpanded -Expanded (-not $script:DetailsExpanded)
+})
+
+$btnClose.Add_Click({
+    if (-not $script:IsRunning) {
+        $form.Close()
+    }
+})
+
+$form.Add_FormClosing({
+    param($s, $e)
+    if ($script:IsRunning) {
+        $e.Cancel = $true
+    }
+})
+
+# Shared thread-safe queue for progress pipe messages and child output.
+$script:MsgQueue = New-Object "System.Collections.Concurrent.ConcurrentQueue[string]"
+$script:ActiveProc = $null
+$script:ActiveStage = "idle" # idle | build | run | done
+$script:BuildOutTask = $null
+$script:BuildErrTask = $null
+$script:PipeServer = $null
+$script:PipeReader = $null
+$script:PipeWaitAsync = $null
+$script:PipeReadTask = $null
+$script:PipeName = ""
+
+function Stop-ProgressPipe {
+    if ($script:PipeReader) {
+        try { $script:PipeReader.Dispose() } catch { }
+        $script:PipeReader = $null
+    }
+    if ($script:PipeServer) {
+        try { $script:PipeServer.Dispose() } catch { }
+        $script:PipeServer = $null
+    }
+    $script:PipeWaitAsync = $null
+    $script:PipeReadTask = $null
+    $script:PipeName = ""
+}
+
+function Start-ProgressPipe {
+    Stop-ProgressPipe
+    $name = "wws-progress-" + [Guid]::NewGuid().ToString("N")
+    $srv = New-Object System.IO.Pipes.NamedPipeServerStream(
+        $name,
+        [System.IO.Pipes.PipeDirection]::In,
+        1,
+        [System.IO.Pipes.PipeTransmissionMode]::Byte,
+        [System.IO.Pipes.PipeOptions]::Asynchronous
+    )
+    $script:PipeName = $name
+    $script:PipeServer = $srv
+    $script:PipeWaitAsync = $srv.BeginWaitForConnection($null, $null)
+    return $name
+}
+
+function Poll-ProgressPipe {
+    if (-not $script:PipeServer) { return }
+
+    if ($script:PipeWaitAsync) {
+        if ($script:PipeWaitAsync.IsCompleted) {
+            try {
+                $script:PipeServer.EndWaitForConnection($script:PipeWaitAsync)
+                $script:PipeWaitAsync = $null
+                $script:PipeReader = New-Object System.IO.StreamReader($script:PipeServer, [System.Text.Encoding]::UTF8)
+                $script:PipeReadTask = $script:PipeReader.ReadLineAsync()
+            }
+            catch {
+                Stop-ProgressPipe
+                return
+            }
+        }
+        else {
+            return
+        }
+    }
+
+    while ($script:PipeReadTask -and $script:PipeReadTask.IsCompleted) {
+        $line = $null
+        try {
+            if ($script:PipeReadTask.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
+                $line = $script:PipeReadTask.Result
+            }
+        }
+        catch {
+            $line = $null
+        }
+        if ($null -eq $line) {
+            Stop-ProgressPipe
+            return
+        }
+        $script:MsgQueue.Enqueue($line)
+        try {
+            $script:PipeReadTask = $script:PipeReader.ReadLineAsync()
+        }
+        catch {
+            Stop-ProgressPipe
+            return
+        }
+    }
+}
+
+function Start-InstallElevationStep {
+    param([string]$ResolvedBinary)
+
+    $useElevated = -not $Standard
+    $pipeName = Start-ProgressPipe
+
+    $argList = @(
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy", "Bypass",
+        "-WindowStyle", "Hidden",
+        "-File", "`"$($paths.InstallPs1)`"",
+        "-BinaryPath", "`"$ResolvedBinary`"",
+        "-NoBuild",
+        "-ProgressPipe", "`"$pipeName`""
+    )
+    if ($InstallDir) {
+        $argList += @("-InstallDir", "`"$InstallDir`"")
+    }
+    if ($useElevated) {
+        $callerSid = Get-CurrentUserSid
+        $argList += @("-Elevated", "-NoElevate", "-InitiatingUserSid", "`"$callerSid`"")
+    }
+    else {
+        $argList += "-Standard"
+    }
+    if ($NoStart) { $argList += "-NoStart" }
+
+    try {
+        if ($useElevated -and -not (Test-IsElevated)) {
+            Set-UiProgress -Percent 40 -Status "Waiting for Administrator approval..." -Hint "Approve the Windows UAC prompt to install into Program Files" -Indeterminate $true
+            Append-UiLog "Requesting Administrator approval (UAC)..."
+            $proc = Start-Process -FilePath $psExe -Verb RunAs -WindowStyle Hidden -ArgumentList $argList -PassThru
+        }
+        else {
+            Set-UiProgress -Percent 45 -Status "Installing Windows Window Snapping..." -Hint "" -Indeterminate $false
+            Append-UiLog "Launching installer..."
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $psExe
+            $psi.Arguments = ($argList -join " ")
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+            $proc = [System.Diagnostics.Process]::Start($psi)
+        }
+        $script:ActiveProc = $proc
+        $script:ActiveStage = "run"
+    }
+    catch {
+        Stop-ProgressPipe
+        $ex = $_.Exception
+        $isCancelled = ($ex -is [System.ComponentModel.Win32Exception] -and $ex.NativeErrorCode -eq 1223) -or
+                       ($ex.InnerException -is [System.ComponentModel.Win32Exception] -and $ex.InnerException.NativeErrorCode -eq 1223) -or
+                       ($ex.Message -match 'canceled by the user|cancelled by the user')
+        if ($isCancelled) {
+            Append-UiLog "Administrator approval was cancelled by the user."
+            Set-UiComplete -Success $false -StatusText "Administrator approval cancelled" -HintText "No changes were made. Click Retry to try again."
+        }
+        else {
+            Append-UiLog "Failed to launch installer: $($ex.Message)"
+            Set-UiComplete -Success $false -StatusText "Could not start installer" -HintText $ex.Message
+        }
+    }
+}
+
+function Start-Workflow {
+    $script:IsRunning = $true
+    $script:LastErrorMsg = ""
+    $script:ActiveProc = $null
+    $script:ActiveStage = "idle"
+    $progressBar.FillColor = $accentColor
+    $lblStatus.ForeColor = $fgColor
+    $btnClose.Enabled = $false
+    $btnClose.Text = "Working..."
+    $btnClose.BackColor = $btnBg
+    $btnClose.ForeColor = $mutedColor
+    $btnClose.FlatAppearance.BorderColor = $btnBorder
+    $btnRetry.Visible = $false
+    $txtLog.Clear()
+
+    if ($Mode -eq "Install") {
+        if (-not (Test-Path -LiteralPath $paths.InstallPs1)) {
+            Append-UiLog "Missing installer script: $($paths.InstallPs1)"
+            Set-UiComplete -Success $false -StatusText "Installer files not found" -HintText "Expected $($paths.InstallPs1)"
+            return
+        }
+
+        $needsBuild = $false
+        if (-not $NoBuild -and $paths.RepoRoot) {
+            $needsBuild = $ForceBuild -or (Test-NeedsCargoBuild -Root $paths.RepoRoot)
+        }
+
+        if ($needsBuild) {
+            Set-UiProgress -Percent 15 -Status "Building release binaries..." -Hint "Compiling wws.exe and wwsw.exe (first build may take a minute)" -Indeterminate $true
+            Append-UiLog "Running: cargo build --release"
+            try {
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = "cargo"
+                $psi.Arguments = "build --release"
+                $psi.WorkingDirectory = $paths.RepoRoot
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.RedirectStandardOutput = $true
+                $psi.RedirectStandardError = $true
+                $proc = New-Object System.Diagnostics.Process
+                $proc.StartInfo = $psi
+                $null = $proc.Start()
+                $script:BuildOutTask = $proc.StandardOutput.ReadLineAsync()
+                $script:BuildErrTask = $proc.StandardError.ReadLineAsync()
+                $script:ActiveProc = $proc
+                $script:ActiveStage = "build"
+            }
+            catch {
+                Append-UiLog "Failed to start cargo: $($_.Exception.Message)"
+                Set-UiComplete -Success $false -StatusText "Build failed" -HintText "Ensure Rust/Cargo is installed and on PATH."
+            }
+            return
+        }
+
+        $binPath = ""
+        if ($paths.RepoRoot) {
+            $cand = Join-Path $paths.RepoRoot "target\release\wws.exe"
+            if (Test-Path -LiteralPath $cand) { $binPath = $cand }
+        }
+        if (-not $binPath) {
+            $cand2 = Join-Path $paths.ScriptDir "wws.exe"
+            if (Test-Path -LiteralPath $cand2) { $binPath = $cand2 }
+            else {
+                $cand3 = Join-Path (Split-Path -Path $paths.ScriptDir -Parent) "wws.exe"
+                if (Test-Path -LiteralPath $cand3) { $binPath = $cand3 }
+            }
+        }
+        if (-not $binPath) {
+            Append-UiLog "Could not locate built wws.exe binary."
+            Set-UiComplete -Success $false -StatusText "Release binaries not found" -HintText "Run without -NoBuild or run cargo build --release first."
+            return
+        }
+
+        Append-UiLog "Release binaries are up to date: $binPath"
+        Start-InstallElevationStep -ResolvedBinary $binPath
+    }
+    else {
+        # Uninstall mode
+        if (-not (Test-Path -LiteralPath $paths.UninstallPs1)) {
+            Append-UiLog "Missing uninstaller script: $($paths.UninstallPs1)"
+            Set-UiComplete -Success $false -StatusText "Uninstaller script not found" -HintText "Expected $($paths.UninstallPs1)"
+            return
+        }
+
+        $targetDir = $InstallDir
+        if (-not $targetDir) {
+            $pfDir = Join-Path $env:ProgramFiles "WindowsWindowSnapping"
+            if (Test-Path -LiteralPath (Join-Path $pfDir "wws.exe")) {
+                $targetDir = $pfDir
+            }
+            else {
+                $targetDir = Join-Path $env:LOCALAPPDATA "WindowsWindowSnapping"
+            }
+        }
+
+        $needsElev = Test-NeedsElevationForUninstall -TargetDir $targetDir
+        $pipeName = Start-ProgressPipe
+        $argList = @(
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy", "Bypass",
+            "-WindowStyle", "Hidden",
+            "-File", "`"$($paths.UninstallPs1)`"",
+            "-InstallDir", "`"$targetDir`"",
+            "-NoElevate",
+            "-ProgressPipe", "`"$pipeName`""
+        )
+        if ($KeepConfig) { $argList += "-KeepConfig" }
+        if ($needsElev) {
+            $callerSid = Get-CurrentUserSid
+            $argList += @("-InitiatingUserSid", "`"$callerSid`"")
+        }
+
+        try {
+            if ($needsElev) {
+                Set-UiProgress -Percent 15 -Status "Waiting for Administrator approval..." -Hint "Approve the Windows UAC prompt to remove the elevated installation" -Indeterminate $true
+                Append-UiLog "Requesting Administrator approval (UAC)..."
+                $proc = Start-Process -FilePath $psExe -Verb RunAs -WindowStyle Hidden -ArgumentList $argList -PassThru
+            }
+            else {
+                Set-UiProgress -Percent 20 -Status "Uninstalling Windows Window Snapping..." -Hint "" -Indeterminate $false
+                Append-UiLog "Launching uninstaller..."
+                $psi = New-Object System.Diagnostics.ProcessStartInfo
+                $psi.FileName = $psExe
+                $psi.Arguments = ($argList -join " ")
+                $psi.UseShellExecute = $false
+                $psi.CreateNoWindow = $true
+                $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+                $proc = [System.Diagnostics.Process]::Start($psi)
+            }
+            $script:ActiveProc = $proc
+            $script:ActiveStage = "run"
+        }
+        catch {
+            Stop-ProgressPipe
+            $ex = $_.Exception
+            $isCancelled = ($ex -is [System.ComponentModel.Win32Exception] -and $ex.NativeErrorCode -eq 1223) -or
+                           ($ex.InnerException -is [System.ComponentModel.Win32Exception] -and $ex.InnerException.NativeErrorCode -eq 1223) -or
+                           ($ex.Message -match 'canceled by the user|cancelled by the user')
+            if ($isCancelled) {
+                Append-UiLog "Administrator approval was cancelled by the user."
+                Set-UiComplete -Success $false -StatusText "Administrator approval cancelled" -HintText "Uninstall did not run. Click Retry to try again."
+            }
+            else {
+                Append-UiLog "Failed to launch uninstaller: $($ex.Message)"
+                Set-UiComplete -Success $false -StatusText "Could not start uninstaller" -HintText $ex.Message
+            }
+        }
+    }
+}
+
+$btnRetry.Add_Click({
+    if (-not $script:IsRunning) {
+        Start-Workflow
+    }
+})
+
+function Poll-BuildOutput {
+    if ($script:ActiveStage -ne "build" -or -not $script:ActiveProc) { return }
+    while ($script:BuildOutTask -and $script:BuildOutTask.IsCompleted) {
+        $line = $null
+        try {
+            if ($script:BuildOutTask.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
+                $line = $script:BuildOutTask.Result
+            }
+        }
+        catch { $line = $null }
+        if ($null -eq $line) {
+            $script:BuildOutTask = $null
+            break
+        }
+        $script:MsgQueue.Enqueue("LOG|" + $line)
+        try { $script:BuildOutTask = $script:ActiveProc.StandardOutput.ReadLineAsync() } catch { $script:BuildOutTask = $null; break }
+    }
+    while ($script:BuildErrTask -and $script:BuildErrTask.IsCompleted) {
+        $line = $null
+        try {
+            if ($script:BuildErrTask.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
+                $line = $script:BuildErrTask.Result
+            }
+        }
+        catch { $line = $null }
+        if ($null -eq $line) {
+            $script:BuildErrTask = $null
+            break
+        }
+        $script:MsgQueue.Enqueue("LOG|" + $line)
+        try { $script:BuildErrTask = $script:ActiveProc.StandardError.ReadLineAsync() } catch { $script:BuildErrTask = $null; break }
+    }
+}
+
+# 60 Hz UI timer to animate progress bar smoothly and drain pipe / child status without blocking.
+$uiTimer = New-Object System.Windows.Forms.Timer
+$uiTimer.Interval = 16
+$uiTimer.Add_Tick({
+    $progressBar.TickAnimation()
+    Poll-ProgressPipe
+    Poll-BuildOutput
+
+    $msg = ""
+    while ($script:MsgQueue.TryDequeue([ref]$msg)) {
+        if ($msg.StartsWith("STEP|")) {
+            $parts = $msg.Split("|", 4)
+            $pct = 0
+            [void][int]::TryParse($parts[1], [ref]$pct)
+            $st = if ($parts.Length -ge 3) { $parts[2] } else { "" }
+            $dt = if ($parts.Length -ge 4) { $parts[3] } else { "" }
+            Set-UiProgress -Percent $pct -Status $st -Hint $dt -Indeterminate $false
+            Append-UiLog ($st + $(if ($dt) { " ($dt)" } else { "" }))
+        }
+        elseif ($msg.StartsWith("ERR|")) {
+            $errText = $msg.Substring(4)
+            $script:LastErrorMsg = $errText
+            Append-UiLog "ERROR: $errText"
+        }
+        elseif ($msg.StartsWith("LOG|")) {
+            $logLine = $msg.Substring(4).Trim()
+            if ($logLine) {
+                Append-UiLog $logLine
+                if ($logLine -match 'Compiling\s+(\S+)') {
+                    $lblHint.Text = "Compiling $($Matches[1])..."
+                }
+            }
+        }
+    }
+
+    if ($script:ActiveProc -and $script:ActiveProc.HasExited) {
+        if ($script:ActiveStage -eq "build") {
+            Poll-BuildOutput
+            $script:BuildOutTask = $null
+            $script:BuildErrTask = $null
+        }
+        $exitCode = $script:ActiveProc.ExitCode
+        $stage = $script:ActiveStage
+        try { $script:ActiveProc.Dispose() } catch { }
+        $script:ActiveProc = $null
+        $script:ActiveStage = "idle"
+
+        if ($stage -eq "build") {
+            if ($exitCode -ne 0) {
+                Append-UiLog "cargo build --release failed with exit code $exitCode."
+                Set-UiComplete -Success $false -StatusText "Release build failed (exit code $exitCode)" -HintText "See details below for compiler output."
+            }
+            else {
+                $binPath = Join-Path $paths.RepoRoot "target\release\wws.exe"
+                Append-UiLog "Build succeeded: $binPath"
+                Start-InstallElevationStep -ResolvedBinary $binPath
+            }
+        }
+        elseif ($stage -eq "run") {
+            # Give pipe one final drain pass so final STEP/ERR messages are captured.
+            Start-Sleep -Milliseconds 60
+            Poll-ProgressPipe
+            $tail = ""
+            while ($script:MsgQueue.TryDequeue([ref]$tail)) {
+                if ($tail.StartsWith("ERR|")) {
+                    $script:LastErrorMsg = $tail.Substring(4)
+                    Append-UiLog "ERROR: $($script:LastErrorMsg)"
+                }
+                elseif ($tail.StartsWith("STEP|")) {
+                    $parts = $tail.Split("|", 4)
+                    if ($parts.Length -ge 3) { Append-UiLog $parts[2] }
+                }
+            }
+            Stop-ProgressPipe
+
+            if ($exitCode -eq 0) {
+                if ($Mode -eq "Uninstall") {
+                    Set-UiComplete -Success $true -StatusText "Uninstall complete" -HintText "Native Windows snapping has been restored."
+                }
+                elseif ($isUpdate) {
+                    Set-UiComplete -Success $true -StatusText "Update complete — running in the background" -HintText "Use Win + Arrow keys or drag windows to screen edges."
+                }
+                else {
+                    Set-UiComplete -Success $true -StatusText "Installation complete — running in the background" -HintText "Use Win + Arrow keys or drag windows to screen edges."
+                }
+            }
+            else {
+                $summary = if ($script:LastErrorMsg) { $script:LastErrorMsg } else { "Process exited with code $exitCode." }
+                $titleErr = if ($Mode -eq "Uninstall") { "Uninstall finished with errors" } else { "Installation failed" }
+                Set-UiComplete -Success $false -StatusText $titleErr -HintText $summary
+            }
+        }
+    }
+})
+
+$form.Add_Shown({
+    [WwsUiNative]::ApplyDarkTitleBar($form.Handle, (-not $isLight))
+    $uiTimer.Start()
+    Start-Workflow
+})
+
+$form.Add_FormClosed({
+    $uiTimer.Stop()
+    $uiTimer.Dispose()
+    Stop-ProgressPipe
+})
+
+[void]$form.ShowDialog()
+$form.Dispose()

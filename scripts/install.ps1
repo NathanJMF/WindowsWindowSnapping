@@ -72,6 +72,9 @@ param(
     # Internal: SID of the interactive user who launched UAC elevation (guards against separate-admin UAC mismatch).
     [string]$InitiatingUserSid = "",
 
+    # Internal: optional named pipe for streaming structured progress updates to scripts/installer-ui.ps1.
+    [string]$ProgressPipe = "",
+
     # Internal: pause at end when invoked via double-clicked install.cmd.
     [switch]$PauseOnExit
 )
@@ -83,6 +86,51 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $useElevated = (-not $Standard) -or $Elevated
 $shouldStart = (-not $NoStart) -or $StartNow
 $currentSessionId = (Get-Process -Id $PID).SessionId
+
+$script:ProgressPipeClient = $null
+$script:ProgressPipeWriter = $null
+if ($ProgressPipe -and $ProgressPipe -match '^wws-progress-[0-9a-f]{32}$') {
+    try {
+        Add-Type -AssemblyName System.Core -ErrorAction SilentlyContinue
+        $pipeClient = New-Object System.IO.Pipes.NamedPipeClientStream(".", $ProgressPipe, [System.IO.Pipes.PipeDirection]::Out)
+        $pipeClient.Connect(1500)
+        $pipeWriter = New-Object System.IO.StreamWriter($pipeClient, [System.Text.Encoding]::UTF8)
+        $pipeWriter.AutoFlush = $true
+        $script:ProgressPipeClient = $pipeClient
+        $script:ProgressPipeWriter = $pipeWriter
+    }
+    catch {
+        $script:ProgressPipeClient = $null
+        $script:ProgressPipeWriter = $null
+    }
+}
+
+function Send-InstallProgress {
+    param(
+        [int]$Percent,
+        [string]$Status,
+        [string]$Detail = ""
+    )
+    if ($script:ProgressPipeWriter) {
+        try {
+            $safeStatus = ($Status -replace '[\r\n|]+', ' ').Trim()
+            $safeDetail = ($Detail -replace '[\r\n]+', ' ').Trim()
+            $script:ProgressPipeWriter.WriteLine("STEP|$Percent|$safeStatus|$safeDetail")
+        }
+        catch { }
+    }
+}
+
+function Close-InstallProgressPipe {
+    if ($script:ProgressPipeWriter) {
+        try { $script:ProgressPipeWriter.Dispose() } catch { }
+        $script:ProgressPipeWriter = $null
+    }
+    if ($script:ProgressPipeClient) {
+        try { $script:ProgressPipeClient.Dispose() } catch { }
+        $script:ProgressPipeClient = $null
+    }
+}
 
 function Get-CurrentUserSid {
     return [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -556,6 +604,25 @@ function New-Shortcut {
     $sc.Save()
 }
 
+function Write-SelfContainedUninstallVbs {
+    param([string]$TargetDir)
+    $vbsPath = Join-Path $TargetDir "uninstall.vbs"
+    $content = @'
+Option Explicit
+Dim fso, shell, installDir, uiScript, psExe, cmd
+Set fso = CreateObject("Scripting.FileSystemObject")
+Set shell = CreateObject("WScript.Shell")
+installDir = fso.GetParentFolderName(WScript.ScriptFullName)
+uiScript = fso.BuildPath(installDir, "installer-ui.ps1")
+psExe = shell.ExpandEnvironmentStrings("%SystemRoot%") & "\System32\WindowsPowerShell\v1.0\powershell.exe"
+shell.CurrentDirectory = shell.ExpandEnvironmentStrings("%TEMP%")
+cmd = """" & psExe & """ -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File """ & uiScript & """ -Mode Uninstall -InstallDir """ & installDir & """"
+shell.Run cmd, 0, False
+'@
+    Set-Content -LiteralPath $vbsPath -Value $content -Encoding ASCII
+    return $vbsPath
+}
+
 function Write-SelfContainedUninstallCmd {
     param([string]$TargetDir)
     $cmdPath = Join-Path $TargetDir "uninstall.cmd"
@@ -709,6 +776,10 @@ try {
     $isUpdate = (Test-Path -LiteralPath $installedExe) -or (Test-Path -LiteralPath $installedGuiExe) -or $migratingFromLegacy
     if ($isUpdate) {
         Write-Host "[wws-install] Existing installation detected; updating in place..."
+        Send-InstallProgress -Percent 48 -Status "Existing installation detected; updating in place..." -Detail "Target: $InstallDir"
+    }
+    else {
+        Send-InstallProgress -Percent 48 -Status "Preparing installation..." -Detail "Target: $InstallDir"
     }
 
     $taskName = "WindowsWindowSnapping"
@@ -732,6 +803,7 @@ try {
             catch { }
         }
         Write-Host "[wws-install] Gracefully stopping running wws/wwsw process(es)..."
+        Send-InstallProgress -Percent 55 -Status "Stopping running background service..." -Detail "Sending graceful WM_CLOSE to active wws/wwsw instance"
         Send-ControlWindowClose
 
         foreach ($p in $running) {
@@ -765,6 +837,7 @@ try {
     }
 
     # 4. Stage backups and copy binaries into InstallDir (keep backups until task registration & startup succeed).
+    Send-InstallProgress -Percent 66 -Status "Installing binaries to $InstallDir..." -Detail "Copying wws.exe and wwsw.exe"
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     if ($useElevated -and -not (Test-IsAdminProtectedPath -PathValue $InstallDir)) {
         throw "Install directory '$InstallDir' failed admin write-protection check after creation."
@@ -799,7 +872,15 @@ try {
     if (Test-Path -LiteralPath $sourceUninstallPs1) {
         Copy-FileWithRetry -Source $sourceUninstallPs1 -Destination $installedUninstallPs1
     }
+    $sourceInstallerUiPs1 = Join-Path $PSScriptRoot "installer-ui.ps1"
+    $installedInstallerUiPs1 = Join-Path $InstallDir "installer-ui.ps1"
+    $hasGuiUninstaller = $false
+    if (Test-Path -LiteralPath $sourceInstallerUiPs1) {
+        Copy-FileWithRetry -Source $sourceInstallerUiPs1 -Destination $installedInstallerUiPs1
+        $hasGuiUninstaller = $true
+    }
     $installedUninstallCmd = Write-SelfContainedUninstallCmd -TargetDir $InstallDir
+    $installedUninstallVbs = if ($hasGuiUninstaller) { Write-SelfContainedUninstallVbs -TargetDir $InstallDir } else { "" }
     Write-Host "[wws-install] Installed uninstaller to: $installedUninstallCmd"
 
     # 5. Register logon scheduled task (unless -NoAutoStart)
@@ -812,6 +893,7 @@ try {
 
         $modeLabel = if ($useElevated) { "elevated" } else { "standard" }
         Write-Host "[wws-install] Registering logon task ($modeLabel)..."
+        Send-InstallProgress -Percent 76 -Status "Registering Windows logon task..." -Detail "Mode: $modeLabel"
         $taskRes = Invoke-NativeQuiet -FilePath $installedExe -Arguments $installArgs
         if ($taskRes.ExitCode -ne 0) {
             throw "Failed to register logon task via '$installedExe $($installArgs -join ' ')' (exit code $($taskRes.ExitCode)): $($taskRes.Output)"
@@ -822,12 +904,20 @@ try {
 
     # 6. Register Windows Settings -> Apps -> Installed Apps entry (per-user HKCU)
     if (-not $NoAppsEntry) {
+        Send-InstallProgress -Percent 83 -Status "Updating Settings -> Apps and Start Menu..." -Detail "Registering Installed Apps entry"
         $uninstallRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\WindowsWindowSnapping"
         $version = Get-CrateVersion -Root $repoRoot
         $totalBytes = (Get-ChildItem -LiteralPath $InstallDir -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
         if (-not $totalBytes) { $totalBytes = 0 }
         $estimatedKB = [int][Math]::Max(1, [Math]::Ceiling(($totalBytes) / 1024.0))
         $displayIcon = if (Test-Path -LiteralPath $installedGuiExe) { $installedGuiExe } else { $installedExe }
+        $wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
+        $uninstallCommand = if ($installedUninstallVbs -and (Test-Path -LiteralPath $wscriptExe)) {
+            "`"$wscriptExe`" //B //Nologo `"$installedUninstallVbs`""
+        }
+        else {
+            "`"$installedUninstallCmd`""
+        }
 
         New-Item -Path $uninstallRegPath -Force | Out-Null
         Set-ItemProperty -Path $uninstallRegPath -Name "DisplayName" -Value "Windows Window Snapping"
@@ -835,7 +925,7 @@ try {
         Set-ItemProperty -Path $uninstallRegPath -Name "Publisher" -Value "NathanJMF"
         Set-ItemProperty -Path $uninstallRegPath -Name "InstallLocation" -Value $InstallDir
         Set-ItemProperty -Path $uninstallRegPath -Name "DisplayIcon" -Value $displayIcon
-        Set-ItemProperty -Path $uninstallRegPath -Name "UninstallString" -Value "`"$installedUninstallCmd`""
+        Set-ItemProperty -Path $uninstallRegPath -Name "UninstallString" -Value $uninstallCommand
         Set-ItemProperty -Path $uninstallRegPath -Name "QuietUninstallString" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$installedUninstallPs1`" -InstallDir `"$InstallDir`" -Quiet"
         Set-ItemProperty -Path $uninstallRegPath -Name "URLInfoAbout" -Value "https://github.com/NathanJMF/WindowsWindowSnapping"
         Set-ItemProperty -Path $uninstallRegPath -Name "NoModify" -Value 1 -Type DWord
@@ -849,6 +939,7 @@ try {
         $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Windows Window Snapping"
         New-Item -ItemType Directory -Force -Path $startMenuDir | Out-Null
         $launchTarget = if (Test-Path -LiteralPath $installedGuiExe) { $installedGuiExe } else { $installedExe }
+        $wscriptExe = Join-Path $env:SystemRoot "System32\wscript.exe"
         New-Shortcut `
             -ShortcutPath (Join-Path $startMenuDir "Windows Window Snapping.lnk") `
             -TargetPath $launchTarget `
@@ -856,11 +947,21 @@ try {
             -WorkingDirectory $InstallDir `
             -Description "Start Windows Window Snapping" `
             -WindowStyle 7
-        New-Shortcut `
-            -ShortcutPath (Join-Path $startMenuDir "Uninstall Windows Window Snapping.lnk") `
-            -TargetPath $installedUninstallCmd `
-            -WorkingDirectory $InstallDir `
-            -Description "Uninstall Windows Window Snapping and restore native Windows snapping"
+        if ($installedUninstallVbs -and (Test-Path -LiteralPath $wscriptExe)) {
+            New-Shortcut `
+                -ShortcutPath (Join-Path $startMenuDir "Uninstall Windows Window Snapping.lnk") `
+                -TargetPath $wscriptExe `
+                -Arguments "//B //Nologo `"$installedUninstallVbs`"" `
+                -WorkingDirectory $InstallDir `
+                -Description "Uninstall Windows Window Snapping and restore native Windows snapping"
+        }
+        else {
+            New-Shortcut `
+                -ShortcutPath (Join-Path $startMenuDir "Uninstall Windows Window Snapping.lnk") `
+                -TargetPath $installedUninstallCmd `
+                -WorkingDirectory $InstallDir `
+                -Description "Uninstall Windows Window Snapping and restore native Windows snapping"
+        }
         Write-Host "[wws-install] Added Start Menu shortcuts in: $startMenuDir"
     }
 
@@ -874,6 +975,7 @@ try {
 
     # 9. Launch zero-console wwsw.exe right away (unless -NoStart) and verify it stays running
     if ($shouldStart) {
+        Send-InstallProgress -Percent 90 -Status "Starting Windows Window Snapping..." -Detail "Launching background service and verifying health"
         if ($taskRegistered) {
             Write-Host "[wws-install] Starting via scheduled task '$taskName'..."
             $runRes = Invoke-NativeQuiet -FilePath "schtasks.exe" -Arguments @("/Run", "/TN", $taskName)
@@ -921,7 +1023,7 @@ try {
     $stagedBackups = @()
 
     if ($migratingFromLegacy -and -not (Test-PathHasReparsePoint -PathValue $legacyDir)) {
-        foreach ($legacyFile in @("wws.exe", "wwsw.exe", "uninstall.ps1", "uninstall.cmd")) {
+        foreach ($legacyFile in @("wws.exe", "wwsw.exe", "uninstall.ps1", "uninstall.cmd", "uninstall.vbs", "installer-ui.ps1")) {
             $lp = Join-Path $legacyDir $legacyFile
             if ((Test-Path -LiteralPath $lp) -and -not (Test-PathHasReparsePoint -PathValue $lp)) {
                 Remove-Item -LiteralPath $lp -Force -ErrorAction SilentlyContinue
@@ -934,15 +1036,23 @@ try {
     }
 
     $doneVerb = if ($isUpdate) { "Update complete!" } else { "Installation complete!" }
+    Send-InstallProgress -Percent 100 -Status $doneVerb -Detail "Installed to $InstallDir"
     Write-Host ""
     Write-Host "[wws-install] $doneVerb" -ForegroundColor Green
     Write-Host "  Installed to : $InstallDir"
     Write-Host "  Check status : wws status"
     Write-Host "  Stop daemon  : wws stop"
-    Write-Host "  Uninstall    : Settings -> Apps -> Windows Window Snapping, Start Menu, or uninstall.cmd"
+    Write-Host "  Uninstall    : Settings -> Apps -> Windows Window Snapping, Start Menu, or Uninstall.vbs"
 }
 catch {
     $errMsg = $_.Exception.Message
+    if ($script:ProgressPipeWriter) {
+        try {
+            $safeErr = ($errMsg -replace '[\r\n]+', ' ').Trim()
+            $script:ProgressPipeWriter.WriteLine("ERR|$safeErr")
+        }
+        catch { }
+    }
     Write-Host ""
     Write-Host "[wws-install] ERROR: $errMsg" -ForegroundColor Red
 
@@ -991,6 +1101,7 @@ catch {
     $scriptExitCode = 1
 }
 finally {
+    Close-InstallProgressPipe
     if ($PauseOnExit) {
         Write-Host ""
         Write-Host "Press any key to close..."

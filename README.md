@@ -8,7 +8,7 @@ Ubuntu-style keyboard (`Win+Arrow`) and mouse window snapping with smooth DWM re
 
 Re-running the installer automatically **updates an existing installation in place** (stops the running daemon, replaces the binaries atomically, refreshes the logon task and shortcuts, and restarts `wwsw.exe`).
 
-- **From a local clone (easiest):** double-click **`install.cmd`** in File Explorer (or run `.\install.cmd` in any terminal).
+- **From a local clone (easiest, zero-console GUI):** double-click **`Install.vbs`** in File Explorer (shows a clean progress window + single UAC prompt with no CMD/PowerShell windows; `install.cmd` also launches the GUI when double-clicked or accepts CLI flags like `.\install.cmd -Standard`).
 - **From any Windows PC (one-line PowerShell):**
   ```powershell
   irm https://raw.githubusercontent.com/NathanJMF/WindowsWindowSnapping/main/scripts/web-install.ps1 | iex
@@ -30,7 +30,7 @@ What the installer does automatically:
 Pick whichever is easiest — all three run the exact same clean teardown:
 - **Windows Settings → Apps → Installed Apps → Windows Window Snapping → Uninstall**
 - **Start Menu → Windows Window Snapping → Uninstall Windows Window Snapping**
-- Double-click **`uninstall.cmd`** (or run `.\uninstall.cmd` / `.\scripts\uninstall.ps1`)
+- Double-click **`Uninstall.vbs`** (zero-console GUI) or run `.\uninstall.cmd` / `.\scripts\uninstall.ps1`
 
 What the uninstaller does automatically:
 1. Auto-detects the install directory and auto-elevates via UAC if needed to stop an elevated daemon, remove its logon task, and delete Program Files binaries.

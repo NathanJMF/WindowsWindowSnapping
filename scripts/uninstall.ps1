@@ -44,6 +44,9 @@ param(
     # Internal: SID of the interactive user who launched UAC elevation.
     [string]$InitiatingUserSid = "",
 
+    # Internal: optional named pipe for streaming structured progress updates to scripts/installer-ui.ps1.
+    [string]$ProgressPipe = "",
+
     [switch]$PauseOnExit
 )
 
@@ -51,6 +54,51 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $currentSessionId = (Get-Process -Id $PID).SessionId
+
+$script:ProgressPipeClient = $null
+$script:ProgressPipeWriter = $null
+if ($ProgressPipe -and $ProgressPipe -match '^wws-progress-[0-9a-f]{32}$') {
+    try {
+        Add-Type -AssemblyName System.Core -ErrorAction SilentlyContinue
+        $pipeClient = New-Object System.IO.Pipes.NamedPipeClientStream(".", $ProgressPipe, [System.IO.Pipes.PipeDirection]::Out)
+        $pipeClient.Connect(1500)
+        $pipeWriter = New-Object System.IO.StreamWriter($pipeClient, [System.Text.Encoding]::UTF8)
+        $pipeWriter.AutoFlush = $true
+        $script:ProgressPipeClient = $pipeClient
+        $script:ProgressPipeWriter = $pipeWriter
+    }
+    catch {
+        $script:ProgressPipeClient = $null
+        $script:ProgressPipeWriter = $null
+    }
+}
+
+function Send-UninstallProgress {
+    param(
+        [int]$Percent,
+        [string]$Status,
+        [string]$Detail = ""
+    )
+    if ($script:ProgressPipeWriter) {
+        try {
+            $safeStatus = ($Status -replace '[\r\n|]+', ' ').Trim()
+            $safeDetail = ($Detail -replace '[\r\n]+', ' ').Trim()
+            $script:ProgressPipeWriter.WriteLine("STEP|$Percent|$safeStatus|$safeDetail")
+        }
+        catch { }
+    }
+}
+
+function Close-UninstallProgressPipe {
+    if ($script:ProgressPipeWriter) {
+        try { $script:ProgressPipeWriter.Dispose() } catch { }
+        $script:ProgressPipeWriter = $null
+    }
+    if ($script:ProgressPipeClient) {
+        try { $script:ProgressPipeClient.Dispose() } catch { }
+        $script:ProgressPipeClient = $null
+    }
+}
 
 function Get-CurrentUserSid {
     return [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -462,6 +510,8 @@ try {
     $installedGuiExe = Join-Path $InstallDir "wwsw.exe"
     $installedUninstallPs1 = Join-Path $InstallDir "uninstall.ps1"
     $installedUninstallCmd = Join-Path $InstallDir "uninstall.cmd"
+    $installedUninstallVbs = Join-Path $InstallDir "uninstall.vbs"
+    $installedInstallerUiPs1 = Join-Path $InstallDir "installer-ui.ps1"
     $legacyDir = Normalize-DirectoryPath -PathValue (Join-Path $env:LOCALAPPDATA "WindowsWindowSnapping")
     $backupFile = Join-Path $legacyDir "saved-settings.json"
 
@@ -471,6 +521,7 @@ try {
 
     # 1. Gracefully stop any running wwsw/wws process in this session via WM_CLOSE
     #    (never executing an untrusted binary as Administrator).
+    Send-UninstallProgress -Percent 25 -Status "Stopping running background service..." -Detail "Target: $InstallDir"
     $running = @(Get-SessionWwsProcesses)
     if ($running.Count -gt 0) {
         Write-Host "[wws-uninstall] Gracefully stopping running wws/wwsw process(es)..."
@@ -522,6 +573,7 @@ try {
 
     if ($cliForRecovery) {
         Write-Host "[wws-uninstall] Restoring original Windows snap settings..."
+        Send-UninstallProgress -Percent 45 -Status "Restoring native Windows snapping..." -Detail "Running wws restore-settings"
         $restoreRes = Invoke-NativeQuiet -FilePath $cliForRecovery -Arguments @("restore-settings")
         if ($restoreRes.ExitCode -ne 0) {
             $hadFailure = $true
@@ -532,6 +584,7 @@ try {
         }
 
         Write-Host "[wws-uninstall] Removing logon task via wws.exe uninstall..."
+        Send-UninstallProgress -Percent 60 -Status "Removing Windows logon task..." -Detail "Unregistering scheduled task"
         $uninstRes = Invoke-NativeQuiet -FilePath $cliForRecovery -Arguments @("uninstall")
         if ($uninstRes.ExitCode -ne 0) {
             Write-Warning "wws.exe uninstall exited with code $($uninstRes.ExitCode): $($uninstRes.Output)"
@@ -539,6 +592,7 @@ try {
     }
     else {
         Write-Host "[wws-uninstall] Checking scheduled tasks and settings backup directly..."
+        Send-UninstallProgress -Percent 55 -Status "Checking scheduled tasks and settings..."
     }
 
     # Verify saved-settings.json was actually cleared (e.g., if daemon exited cleanly it already cleared it;
@@ -582,6 +636,7 @@ try {
     }
 
     # 4. Remove Start Menu shortcuts
+    Send-UninstallProgress -Percent 75 -Status "Removing shortcuts, Apps entry, and PATH..."
     $startMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Windows Window Snapping"
     if (Test-Path -LiteralPath $startMenuDir) {
         Remove-Item -LiteralPath $startMenuDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -646,8 +701,9 @@ try {
     }
 
     # Clean up legacy LocalAppData directory if distinct from InstallDir (skip if reparse point when elevated)
+    Send-UninstallProgress -Percent 88 -Status "Cleaning up installed files..."
     if (-not $legacyDir.Equals($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $legacyDir) -and ((-not $isElev) -or -not (Test-PathHasReparsePoint -PathValue $legacyDir))) {
-        foreach ($legacyFile in @("wwsw.exe", "uninstall.ps1", "uninstall.cmd")) {
+        foreach ($legacyFile in @("wwsw.exe", "uninstall.ps1", "uninstall.cmd", "uninstall.vbs", "installer-ui.ps1")) {
             $lp = Join-Path $legacyDir $legacyFile
             if ((Test-Path -LiteralPath $lp) -and ((-not $isElev) -or -not (Test-PathHasReparsePoint -PathValue $lp))) {
                 Remove-Item -LiteralPath $lp -Force -ErrorAction SilentlyContinue
@@ -677,7 +733,7 @@ try {
 
     if (-not $hadFailure -and $installDirSafeToDelete) {
         if (-not $runningFromInstallDir) {
-            foreach ($helper in @($installedUninstallCmd, $installedUninstallPs1)) {
+            foreach ($helper in @($installedUninstallCmd, $installedUninstallPs1, $installedUninstallVbs, $installedInstallerUiPs1)) {
                 if ((Test-Path -LiteralPath $helper) -and ((-not $isElev) -or -not (Test-PathHasReparsePoint -PathValue $helper))) {
                     Remove-Item -LiteralPath $helper -Force -ErrorAction SilentlyContinue
                 }
@@ -700,17 +756,26 @@ try {
             $psDir = $InstallDir.Replace("'", "''")
             $psCmdFile = $installedUninstallCmd.Replace("'", "''")
             $psPs1File = $installedUninstallPs1.Replace("'", "''")
+            $psVbsFile = $installedUninstallVbs.Replace("'", "''")
+            $psUiFile = $installedInstallerUiPs1.Replace("'", "''")
             if ($KeepConfig) {
-                $deferredCleanupScript = "Start-Sleep -Seconds 2; Remove-Item -LiteralPath '$psCmdFile','$psPs1File' -Force -ErrorAction SilentlyContinue"
+                $deferredCleanupScript = "Start-Sleep -Seconds 3; Remove-Item -LiteralPath '$psCmdFile','$psPs1File','$psVbsFile','$psUiFile' -Force -ErrorAction SilentlyContinue"
             }
             else {
-                $deferredCleanupScript = "Start-Sleep -Seconds 2; Remove-Item -LiteralPath '$psCmdFile','$psPs1File' -Force -ErrorAction SilentlyContinue; if ((Test-Path -LiteralPath '$psDir') -and @(Get-ChildItem -LiteralPath '$psDir' -Force -ErrorAction SilentlyContinue).Count -eq 0) { Remove-Item -LiteralPath '$psDir' -Force -ErrorAction SilentlyContinue }"
+                $deferredCleanupScript = "Start-Sleep -Seconds 3; Remove-Item -LiteralPath '$psCmdFile','$psPs1File','$psVbsFile','$psUiFile' -Force -ErrorAction SilentlyContinue; if ((Test-Path -LiteralPath '$psDir') -and @(Get-ChildItem -LiteralPath '$psDir' -Force -ErrorAction SilentlyContinue).Count -eq 0) { Remove-Item -LiteralPath '$psDir' -Force -ErrorAction SilentlyContinue }"
             }
             Write-Host "[wws-uninstall] Will clean up $InstallDir upon exit."
         }
     }
 
     if ($hadFailure) {
+        if ($script:ProgressPipeWriter) {
+            try {
+                $safeErr = (($failureReasons -join '; ') -replace '[\r\n]+', ' ').Trim()
+                $script:ProgressPipeWriter.WriteLine("ERR|$safeErr")
+            }
+            catch { }
+        }
         Write-Host ""
         Write-Host "[wws-uninstall] Uninstall finished with errors:" -ForegroundColor Red
         foreach ($r in $failureReasons) {
@@ -719,16 +784,25 @@ try {
         $scriptExitCode = 1
     }
     else {
+        Send-UninstallProgress -Percent 100 -Status "Uninstall complete! Native Windows snapping restored." -Detail "Removed from $InstallDir"
         Write-Host ""
         Write-Host "[wws-uninstall] Uninstall complete. Native Windows snapping has been restored." -ForegroundColor Green
     }
 }
 catch {
+    if ($script:ProgressPipeWriter) {
+        try {
+            $safeErr = ($_.Exception.Message -replace '[\r\n]+', ' ').Trim()
+            $script:ProgressPipeWriter.WriteLine("ERR|$safeErr")
+        }
+        catch { }
+    }
     Write-Host ""
     Write-Host "[wws-uninstall] ERROR: $($_.Exception.Message)" -ForegroundColor Red
     $scriptExitCode = 1
 }
 finally {
+    Close-UninstallProgressPipe
     if ($PauseOnExit -and -not $Quiet) {
         Write-Host ""
         Write-Host "Press any key to close..."
