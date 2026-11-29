@@ -2,6 +2,41 @@
 
 Ubuntu-style keyboard (`Win+Arrow`) and 9-zone mouse window snapping with smooth DWM reveal animations for Windows 11/10, written in Rust using **exclusively documented, update-safe Win32/DWM APIs** (no undocumented DWM ordinals, no Explorer patching, no DLL injection).
 
+## Quick Install & Uninstall
+
+### Install (one click / one command)
+
+- **From a local clone (easiest):** double-click **`install.cmd`** in File Explorer (or run `.\install.cmd` in any terminal).
+- **From any Windows PC (one-line PowerShell):**
+  ```powershell
+  irm https://raw.githubusercontent.com/NathanJMF/WindowsWindowSnapping/main/scripts/web-install.ps1 | iex
+  ```
+
+What the installer does automatically:
+1. Builds standalone zero-dependency `wws.exe` + zero-console `wwsw.exe` (skipping the build if binaries are already up to date, or downloading the latest GitHub Release when run via `web-install.ps1`).
+2. Prompts once for Windows UAC elevation (pass `-Standard` for a non-elevated install) so snapping also works on Administrator apps like Task Manager and elevated terminals without UAC prompts at sign-in.
+3. Installs `wws.exe`, `wwsw.exe`, and a self-contained uninstaller into `%LOCALAPPDATA%\WindowsWindowSnapping`.
+4. Registers:
+   - Logon scheduled task (`WindowsWindowSnapping` → silent `wwsw.exe run`)
+   - **Windows Settings → Apps → Installed Apps** entry (`Windows Window Snapping`)
+   - Start Menu shortcuts (`Windows Window Snapping` & `Uninstall Windows Window Snapping`)
+   - User `PATH` entry (so `wws status` / `wws stop` work in any terminal)
+5. Starts `wwsw.exe` immediately and disables Windows' built-in snapping, top Snap Bar drop-down, Snap Layouts flyout, and Snap Assist (backing up your original values first).
+
+### Uninstall (reverts everything cleanly)
+
+Pick whichever is easiest — all three run the exact same clean teardown:
+- **Windows Settings → Apps → Installed Apps → Windows Window Snapping → Uninstall**
+- **Start Menu → Windows Window Snapping → Uninstall Windows Window Snapping**
+- Double-click **`uninstall.cmd`** (or run `.\uninstall.cmd` / `.\scripts\uninstall.ps1`)
+
+What the uninstaller does automatically:
+1. Auto-elevates via UAC if needed to stop an elevated daemon and remove its logon task.
+2. Gracefully stops `wwsw.exe` / `wws.exe` and restores all snapped window corners and original Windows native snap settings (`SPI_SETWINARRANGING`, `SPI_SETDOCKMOVING`, `SPI_SETSNAPSIZING`, and `Explorer\Advanced` keys).
+3. Removes the logon scheduled task, Start Menu shortcuts, Windows Settings → Apps entry, User `PATH` entry, binaries, and `%LOCALAPPDATA%\WindowsWindowSnapping` (including self-cleanup when launched from Settings → Apps).
+
+---
+
 ## Highlights
 
 - **Ubuntu-style `Win+Arrow` keyboard snapping** (full specification in [RULES.md](RULES.md)):
@@ -14,12 +49,13 @@ Ubuntu-style keyboard (`Win+Arrow`) and 9-zone mouse window snapping with smooth
   - `Win+Shift+Arrow` is left untouched for Windows' native monitor jump.
 - **9-zone Ubuntu-style mouse snapping**:
   - Top edge (middle) = Full (maximize), Left/Right/Bottom edges = halves, 4 corners = quarters, interior = none.
-  - Translucent click-through rounded preview overlay that never steals focus.
+  - Translucent click-through frosted rounded preview overlay that never steals focus.
   - Shared-edge dwell filtering so casually dragging across monitors never false-triggers.
-  - Drag-out untiling restores pre-snap `untiled_rect` anchored proportionally under the cursor.
+  - Drag-from-maximize and drag-out untiling restore pre-snap `untiled_rect` anchored proportionally under the cursor.
   - Mouse snapping resets a window's keyboard snap sequence per `RULES.md`.
-- **Smooth DWM reveal animations**:
+- **Smooth DWM reveal animations & 0 px edge alignment**:
   - Asks the target window **once** for its final geometry (never per-frame `SetWindowPos`), paced to `DwmFlush()` along per-axis `EasedPath` curves with `Handover` crossfade and automatic Tier-2 zero-mutation / Instant fallbacks.
+  - Compensates for Windows 11's `DWMWA_VISIBLE_FRAME_BORDER_THICKNESS` (clamped on shared inter-monitor borders) and applies reversible `DWMWCP_DONOTROUND` corner squaring while snapped for 0 px edge/seam gaps.
   - Bulletproof RAII cleanup so no window is ever left hidden, stuck with `DWMWA_TRANSITIONS_FORCEDISABLED`, or covered by an orphaned overlay.
 - **Crash-safe Windows snap disabling**:
   - Persists original SPI and `Explorer\Advanced` snap settings to `%LOCALAPPDATA%\WindowsWindowSnapping\saved-settings.json` **before** changing anything, restores cleanly on exit/Ctrl+C/logoff, and supports explicit post-crash recovery (`wws restore-settings`).
@@ -50,7 +86,7 @@ wws run --safe-animation
 wws run --keep-win-arranging  # keep Windows SPI_SETWINARRANGING enabled (disabled by default)
 wws run --no-mouse-snap
 
-# Register / remove logon scheduled task (prefers sibling wwsw.exe for zero-console startup; use --elevated to snap Admin windows like Task Manager)
+# Register / remove logon scheduled task directly
 wws install
 wws install --elevated
 wws uninstall
@@ -62,12 +98,15 @@ wws status
 wws restore-settings
 ```
 
-Or use the helper scripts in `scripts/`:
+## Script Options
 
 ```powershell
-.\scripts\install.ps1              # build, copy to %LOCALAPPDATA%\WindowsWindowSnapping, register logon task
-.\scripts\install.ps1 -Elevated -StartNow
-.\scripts\uninstall.ps1            # stop wws, restore settings, remove task & binary
+.\scripts\install.ps1                   # default: smart build + UAC elevated install + Apps entry + Start Menu + PATH + start now
+.\scripts\install.ps1 -Standard         # non-elevated install (no UAC prompt)
+.\scripts\install.ps1 -NoStart          # install without starting immediately
+.\scripts\install.ps1 -ForceBuild       # always run cargo build --release
+.\scripts\uninstall.ps1                 # auto-elevates if needed, restores settings, removes everything cleanly
+.\scripts\uninstall.ps1 -KeepConfig     # keep any extra files in install directory
 ```
 
 ## Hyper-V Windows 11 VM Test Workflow
@@ -77,7 +116,7 @@ Or use the helper scripts in `scripts/`:
    .\scripts\vm\create-win11-vm.ps1 -IsoPath "C:\path\to\Win11.iso"
    ```
 2. Complete Windows Setup / OOBE via `vmconnect.exe localhost WWS-Test`.
-3. Push `target\release\wws.exe` into the VM via `Copy-VMFile` and run automated verification checks (CLI status, SPI/registry disable & restore round-trip, optional elevated logon task check, interactive snapping smoke test, and `TRACE`/`FRAME` log collection):
+3. Push `target\release\wws.exe` into the VM via `Copy-VMFile` and run automated verification checks:
    ```powershell
    .\scripts\vm\run-vm-tests.ps1 -VmName "WWS-Test" -TestElevatedTask
    ```
@@ -90,5 +129,3 @@ Summarize `TRACE` / `FRAME` JSONL logs captured via `wws run --debug-log <path>`
 python tools\analyze-logs.py C:\temp\wws.jsonl
 python tools\analyze-logs.py --json C:\temp\wws.jsonl
 ```
-
-Reports per-app snap count, motion duration, handover timing, fade length, frame gap p50/p90/max (worst gap), frame handler cost in microseconds, animation tier breakdown, cancellations, and errors.
