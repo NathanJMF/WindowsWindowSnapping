@@ -167,6 +167,11 @@ pub enum DragKind {
 pub struct MoveResizeClassifier {
     initial_rect: Rect,
     expected_size: Size,
+    /// Optional pre-untile size tolerated during an untiled move drag so an
+    /// in-flight `LOCATIONCHANGE` from the old `SC_MOVE` loop (or a custom app
+    /// that could not be re-anchored via `WM_NCHITTEST(HTCAPTION)`) is never
+    /// misclassified as a manual user resize.
+    snapback_size: Option<Size>,
     last_dpi: u32,
     kind: DragKind,
 }
@@ -176,6 +181,7 @@ impl MoveResizeClassifier {
         Self {
             initial_rect,
             expected_size: initial_rect.size(),
+            snapback_size: None,
             last_dpi: initial_dpi,
             kind: DragKind::Pending,
         }
@@ -192,6 +198,12 @@ impl MoveResizeClassifier {
         self.expected_size = size;
     }
 
+    /// Records the pre-untile snapped window size as a tolerated snapback size
+    /// for the remainder of this move drag.
+    pub fn allow_snapback_size(&mut self, size: Size) {
+        self.snapback_size = Some(size);
+    }
+
     /// Feeds the latest window rectangle and DPI, returning the updated [`DragKind`].
     pub fn observe(&mut self, current_rect: Rect, current_dpi: u32) -> DragKind {
         if self.kind == DragKind::Resize {
@@ -204,16 +216,22 @@ impl MoveResizeClassifier {
         if current_dpi != 0 && self.last_dpi != 0 && current_dpi != self.last_dpi {
             self.last_dpi = current_dpi;
             self.expected_size = current_rect.size();
+            self.snapback_size = None;
             if current_rect.x != self.initial_rect.x || current_rect.y != self.initial_rect.y {
                 self.kind = DragKind::Move;
             }
             return self.kind;
         }
 
-        let size_changed = (current_rect.width - self.expected_size.width).abs() > DEFAULT_TOLERANCE
-            || (current_rect.height - self.expected_size.height).abs() > DEFAULT_TOLERANCE;
+        let matches_size = |target: Size| -> bool {
+            (current_rect.width - target.width).abs() <= DEFAULT_TOLERANCE
+                && (current_rect.height - target.height).abs() <= DEFAULT_TOLERANCE
+        };
 
-        if size_changed {
+        let size_expected =
+            matches_size(self.expected_size) || self.snapback_size.is_some_and(matches_size);
+
+        if !size_expected {
             self.kind = DragKind::Resize;
         } else if current_rect.x != self.initial_rect.x || current_rect.y != self.initial_rect.y {
             self.kind = DragKind::Move;
@@ -910,13 +928,28 @@ impl TrackerRuntime {
         initial_vis: Rect,
         grab_offset: (i32, i32),
     ) {
-        let restored = restore_rect_under_cursor(cursor, initial_vis, saved_untiled, Some(grab_offset));
+        let restored =
+            restore_rect_under_cursor(cursor, initial_vis, saved_untiled, Some(grab_offset));
 
         // Consume saved rect from store, while preserving it on ActiveDrag in case
         // the user immediately drops the window into another snap zone.
         let _ = self.untiled_store.take(hwnd);
 
-        // Update classifier BEFORE resizing so our own restore is not mistaken for a resize.
+        let cur_vis = visible_rect(hwnd).unwrap_or(initial_vis);
+        let cur_raw_before = raw_rect(hwnd);
+
+        // Check whether the dragged point hits HTCAPTION so we can cleanly exit
+        // Windows' stale SC_MOVE loop (user32!xxxMoveSize, which otherwise keeps
+        // the pre-untile snapped width/height cached in MOVESIZEDATA and overwrites
+        // our restored size on the next WM_MOUSEMOVE), apply `restored`, and
+        // restart the caption drag loop with the restored dimensions.
+        let is_caption = nchittest_safe(hwnd, cursor.0, cursor.1) == Some(HTCAPTION as isize)
+            || nchittest_safe(hwnd, cur_vis.x + grab_offset.0, cur_vis.y + grab_offset.1)
+                == Some(HTCAPTION as isize);
+
+        // Update classifier BEFORE resizing so our own restore (and any in-flight
+        // location-change still carrying the pre-untile snapped size) is never
+        // mistaken for a manual resize.
         let insets_before = crate::win32::window::frame_insets(hwnd);
         let expected_raw_size = Size::new(
             restored.width + insets_before.left + insets_before.right,
@@ -926,26 +959,18 @@ impl TrackerRuntime {
             active.untiled_in_this_drag = true;
             active.untile_candidate = None;
             active.preserved_untiled_rect = Some(saved_untiled);
-            active.classifier.expect_size(expected_raw_size);
-        }
-
-        let actual = set_window_visible_rect(hwnd, restored).unwrap_or(restored);
-        if let Some(raw_after) = raw_rect(hwnd) {
-            if let Some(active) = self.active.as_mut() {
-                active.classifier.expect_size(raw_after.size());
+            if let Some(prev_raw) = cur_raw_before {
+                active.classifier.allow_snapback_size(prev_raw.size());
             }
-        }
-
-        // If the user grabbed the far-right portion of a wide snapped window so the
-        // original grab offset falls outside the restored titlebar width, cleanly
-        // re-anchor the OS move loop when WM_NCHITTEST confirms HTCAPTION at cursor.
-        if grab_offset.0 >= restored.width.saturating_sub(24)
-            && nchittest_safe(hwnd, cursor.0, cursor.1) == Some(HTCAPTION as isize)
-        {
-            if let Some(active) = self.active.as_mut() {
+            active.classifier.expect_size(expected_raw_size);
+            if is_caption {
                 active.reanchoring_until =
                     Some(Instant::now() + Duration::from_millis(REANCHOR_WINDOW_MS));
             }
+        }
+
+        if is_caption {
+            // 1. Exit the stale SC_MOVE loop before resizing so MOVESIZEDATA is discarded.
             let mut ignored: usize = 0;
             unsafe {
                 let _ = SendMessageTimeoutW(
@@ -957,6 +982,20 @@ impl TrackerRuntime {
                     NCHITTEST_TIMEOUT_MS,
                     Some(&mut ignored),
                 );
+            }
+        }
+
+        // 2. Apply the restored untiled rect proportionally anchored under the cursor.
+        let actual = set_window_visible_rect(hwnd, restored).unwrap_or(restored);
+        if let Some(raw_after) = raw_rect(hwnd) {
+            if let Some(active) = self.active.as_mut() {
+                active.classifier.expect_size(raw_after.size());
+            }
+        }
+
+        if is_caption {
+            // 3. Restart the OS caption drag loop so it tracks the restored dimensions.
+            unsafe {
                 let _ = PostMessageW(
                     hwnd,
                     WM_NCLBUTTONDOWN,
@@ -1391,9 +1430,20 @@ mod tests {
         let mut clf = MoveResizeClassifier::new(snapped, 96);
         assert_eq!(clf.observe(Rect::new(10, 5, 960, 1040), 96), DragKind::Move);
 
-        // Untile-on-drag-out resizes window to saved 800x600 floating size.
+        // Untile-on-drag-out resizes window to saved 800x600 floating size while
+        // tolerating any in-flight snapback frame from the previous SC_MOVE loop.
+        clf.allow_snapback_size(snapped.size());
         clf.expect_size(Size::new(800, 600));
         assert_eq!(clf.observe(Rect::new(40, 20, 800, 600), 96), DragKind::Move);
+        assert_eq!(
+            clf.observe(Rect::new(55, 25, 960, 1040), 96),
+            DragKind::Move
+        );
+        // Any unrelated size change is still classified as Resize.
+        assert_eq!(
+            clf.observe(Rect::new(55, 25, 700, 500), 96),
+            DragKind::Resize
+        );
     }
 
     #[test]
