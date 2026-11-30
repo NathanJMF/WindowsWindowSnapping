@@ -2,7 +2,7 @@
 //!
 //! Uses documented Win32/GDI/DWM APIs:
 //! - [`drag_tracker`]: `SetWinEventHook` interactive drag tracking, DPI-aware
-//!   move-vs-resize classification, perimeter hit-testing (top center 20%=Full,
+//!   move-vs-resize classification, perimeter hit-testing (top middle third=Full,
 //!   flanking top bands=Top half, left/right/bottom=halves, 4 corners=quarters)
 //!   with shared-edge dwell, untile-on-drag-out, and optional `WH_MOUSE_LL`
 //!   drag-from-maximize.

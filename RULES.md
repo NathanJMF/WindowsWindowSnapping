@@ -94,8 +94,8 @@ Dragging a resizable window to the edges or corners of a monitor work area previ
 
 | Cursor target | Result |
 | --- | --- |
-| Top edge (center 20%) | Full (maximize within work area) |
-| Top edge (left or right side between corner and center 20%) | Top half |
+| Top edge (middle third) | Full (maximize within work area) |
+| Top edge (left or right side between corner and middle third) | Top half |
 | Left edge (middle) | Left half |
 | Right edge (middle) | Right half |
 | Bottom edge (middle) | Bottom half |

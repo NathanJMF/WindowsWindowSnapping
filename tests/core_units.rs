@@ -458,24 +458,24 @@ fn mouse_zones_top_edge_position_splits_corners_top_half_and_center_third_full()
 
     // Primary monitor [0..1920):
     // - [0..120)     -> TopLeft
-    // - [120..768)   -> Top (top half)
-    // - [768..1152)  -> Full (center 20%)
-    // - [1152..1800) -> Top (top half)
+    // - [120..640)   -> Top (top half)
+    // - [640..1280)  -> Full (middle third)
+    // - [1280..1800) -> Top (top half)
     // - [1800..1920) -> TopRight
     assert_eq!(hit_test_zone(&monitors, 119, 4, &cfg).unwrap().zone, SnapZone::TopLeft);
     let left_top = hit_test_zone(&monitors, 120, 4, &cfg).unwrap();
     assert_eq!(left_top.zone, SnapZone::Top);
     assert_eq!(left_top.target_rect, Rect::new(0, 0, 1920, 516));
     assert_eq!(left_top.zone.to_layout(), Layout::new(None, Some(Vertical::Up)));
-    assert_eq!(hit_test_zone(&monitors, 767, 4, &cfg).unwrap().zone, SnapZone::Top);
+    assert_eq!(hit_test_zone(&monitors, 639, 4, &cfg).unwrap().zone, SnapZone::Top);
 
-    let full_start = hit_test_zone(&monitors, 768, 4, &cfg).unwrap();
+    let full_start = hit_test_zone(&monitors, 640, 4, &cfg).unwrap();
     assert_eq!(full_start.zone, SnapZone::Full);
     assert_eq!(full_start.target_rect, Rect::new(0, 0, 1920, 1032));
     assert_eq!(hit_test_zone(&monitors, 960, 4, &cfg).unwrap().zone, SnapZone::Full);
-    assert_eq!(hit_test_zone(&monitors, 1151, 4, &cfg).unwrap().zone, SnapZone::Full);
+    assert_eq!(hit_test_zone(&monitors, 1279, 4, &cfg).unwrap().zone, SnapZone::Full);
 
-    let right_top = hit_test_zone(&monitors, 1152, 4, &cfg).unwrap();
+    let right_top = hit_test_zone(&monitors, 1280, 4, &cfg).unwrap();
     assert_eq!(right_top.zone, SnapZone::Top);
     assert_eq!(right_top.target_rect, Rect::new(0, 0, 1920, 516));
     assert_eq!(hit_test_zone(&monitors, 1799, 4, &cfg).unwrap().zone, SnapZone::Top);
@@ -484,14 +484,14 @@ fn mouse_zones_top_edge_position_splits_corners_top_half_and_center_third_full()
     // Negative-coordinate left monitor [-1920..0):
     assert_eq!(hit_test_zone(&monitors, -1801, 4, &cfg).unwrap().zone, SnapZone::TopLeft);
     assert_eq!(hit_test_zone(&monitors, -1800, 4, &cfg).unwrap().zone, SnapZone::Top);
-    assert_eq!(hit_test_zone(&monitors, -1153, 4, &cfg).unwrap().zone, SnapZone::Top);
-    assert_eq!(hit_test_zone(&monitors, -1152, 4, &cfg).unwrap().zone, SnapZone::Full);
-    assert_eq!(hit_test_zone(&monitors, -769, 4, &cfg).unwrap().zone, SnapZone::Full);
-    assert_eq!(hit_test_zone(&monitors, -768, 4, &cfg).unwrap().zone, SnapZone::Top);
+    assert_eq!(hit_test_zone(&monitors, -1281, 4, &cfg).unwrap().zone, SnapZone::Top);
+    assert_eq!(hit_test_zone(&monitors, -1280, 4, &cfg).unwrap().zone, SnapZone::Full);
+    assert_eq!(hit_test_zone(&monitors, -641, 4, &cfg).unwrap().zone, SnapZone::Full);
+    assert_eq!(hit_test_zone(&monitors, -640, 4, &cfg).unwrap().zone, SnapZone::Top);
     assert_eq!(hit_test_zone(&monitors, -121, 4, &cfg).unwrap().zone, SnapZone::Top);
     assert_eq!(hit_test_zone(&monitors, -120, 4, &cfg).unwrap().zone, SnapZone::TopRight);
 
-    // No timer conversion: hovering in center 20% stays Full indefinitely.
+    // No timer conversion: hovering in middle third stays Full indefinitely.
     let mut dwell = ZoneDwellTracker::new();
     let hit_full = hit_test_zone(&monitors, 960, 4, &cfg);
     assert_eq!(dwell.update(hit_full, 0, &cfg).unwrap().zone, SnapZone::Full);
