@@ -8,7 +8,8 @@ Ubuntu-style keyboard (`Win+Arrow`) and mouse window snapping with smooth DWM re
 
 Re-running the installer automatically **updates an existing installation in place** (stops the running daemon, replaces the binaries atomically, refreshes the logon task and shortcuts, and restarts `wwsw.exe`).
 
-- **From a local clone (easiest, zero-console GUI):** double-click **`Install.vbs`** in File Explorer (shows a clean progress window + single UAC prompt with no CMD/PowerShell windows; CLI options live in `installer\install.cmd` / `installer\install.ps1`, e.g. `.\installer\install.cmd -Standard`).
+- **From a GitHub Release (zero prerequisites):** download and extract `WindowsWindowSnapping-v*-win64.zip` from [Releases](https://github.com/NathanJMF/WindowsWindowSnapping/releases/latest) and double-click **`Install.vbs`** (shows a clean progress window + single UAC prompt with no CMD/PowerShell windows).
+- **From a local clone:** double-click **`Install.vbs`** (builds locally if Rust is installed, or downloads the latest prebuilt release automatically if not; CLI options live in `installer\install.cmd` / `installer\install.ps1`, e.g. `.\installer\install.cmd -Standard`).
 - **From any Windows PC (one-line PowerShell):**
   ```powershell
   irm https://raw.githubusercontent.com/NathanJMF/WindowsWindowSnapping/main/installer/web-install.ps1 | iex
@@ -111,18 +112,6 @@ wws restore-settings
 .\installer\uninstall.ps1 -KeepConfig     # keep any extra files in install directory
 ```
 
-## Hyper-V Windows 11 VM Test Workflow
-
-1. Create and boot an isolated Gen 2 Windows 11 VM (with Secure Boot, vTPM, and Guest Service Interface):
-   ```powershell
-   .\scripts\vm\create-win11-vm.ps1 -IsoPath "C:\path\to\Win11.iso"
-   ```
-2. Complete Windows Setup / OOBE via `vmconnect.exe localhost WWS-Test`.
-3. Push `target\release\wws.exe` into the VM via `Copy-VMFile` and run automated verification checks:
-   ```powershell
-   .\scripts\vm\run-vm-tests.ps1 -VmName "WWS-Test" -TestElevatedTask
-   ```
-
 ## Debug Log Analysis
 
 Summarize `TRACE` / `FRAME` JSONL logs captured via `wws run --debug-log <path>`:
@@ -131,3 +120,7 @@ Summarize `TRACE` / `FRAME` JSONL logs captured via `wws run --debug-log <path>`
 python tools\analyze-logs.py C:\temp\wws.jsonl
 python tools\analyze-logs.py --json C:\temp\wws.jsonl
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

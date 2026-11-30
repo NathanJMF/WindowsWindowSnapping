@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (defaults to v<Cargo.toml version>)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run test suite
+        shell: pwsh
+        run: cargo test --locked
+
+      - name: Run Clippy
+        shell: pwsh
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $crateVer = (Select-String -LiteralPath Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag) {
+            if ("${{ github.ref_type }}" -eq "tag") {
+              $tag = "${{ github.ref_name }}"
+            } else {
+              $tag = "v$crateVer"
+            }
+          }
+          $ver = $tag.TrimStart('v')
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Publishing tag=$tag version=$ver"
+
+      - name: Build and package standalone Windows zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\scripts\package-release.ps1 -Version "${{ steps.meta.outputs.version }}"
+          $zip = "dist/WindowsWindowSnapping-v${{ steps.meta.outputs.version }}-win64.zip"
+          if (-not (Test-Path -LiteralPath $zip)) {
+            throw "Expected release archive not found: $zip"
+          }
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $zip)" | Set-Content -LiteralPath "dist/SHA256SUMS.txt" -Encoding ASCII
+          Get-Content -LiteralPath "dist/SHA256SUMS.txt"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zip = "dist/WindowsWindowSnapping-v${{ steps.meta.outputs.version }}-win64.zip"
+          $sums = "dist/SHA256SUMS.txt"
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip $sums --clobber
+          } else {
+            gh release create $tag $zip $sums `
+              --title "Windows Window Snapping $tag" `
+              --generate-notes
+          }

@@ -567,6 +567,48 @@ $script:PipeReader = $null
 $script:PipeWaitAsync = $null
 $script:PipeReadTask = $null
 $script:PipeName = ""
+$script:DownloadedStageDir = ""
+
+function Get-PrebuiltReleaseForUi {
+    param([string]$RepoName = "NathanJMF/WindowsWindowSnapping")
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    }
+    catch { }
+
+    $stageDir = Join-Path $env:TEMP ("wws-release-dl-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+    try {
+        $headers = @{ "User-Agent" = "WindowsWindowSnapping-Installer" }
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoName/releases/latest" -Headers $headers -TimeoutSec 15
+        $zipAssets = @($release.assets | Where-Object { $_.name -match '\.zip$' })
+        $asset = @($zipAssets | Where-Object { $_.name -match '^WindowsWindowSnapping-.*-win64\.zip$' }) | Select-Object -First 1
+        if (-not $asset -and $zipAssets.Count -eq 1) {
+            $asset = $zipAssets[0]
+        }
+        if (-not $asset) {
+            throw "No prebuilt Windows archive found in the latest GitHub Release."
+        }
+        $zipPath = Join-Path $stageDir "release.zip"
+        $extractDir = Join-Path $stageDir "pkg"
+        Append-UiLog "Downloading $($asset.name) ($($release.tag_name))..."
+        [System.Windows.Forms.Application]::DoEvents()
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -Headers $headers -UseBasicParsing
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+        $exe = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "wws.exe" | Select-Object -First 1
+        if (-not $exe) {
+            throw "Downloaded release archive did not contain wws.exe."
+        }
+        return [PSCustomObject]@{
+            StageDir   = $stageDir
+            BinaryPath = $exe.FullName
+        }
+    }
+    catch {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
 
 function Stop-ProgressPipe {
     if ($script:PipeReader) {
@@ -731,8 +773,9 @@ function Start-Workflow {
             return
         }
 
+        $hasCargo = $null -ne (Get-Command cargo -ErrorAction SilentlyContinue)
         $needsBuild = $false
-        if (-not $NoBuild -and $paths.RepoRoot) {
+        if (-not $NoBuild -and $paths.RepoRoot -and $hasCargo) {
             $needsBuild = $ForceBuild -or (Test-NeedsCargoBuild -Root $paths.RepoRoot)
         }
 
@@ -776,9 +819,23 @@ function Start-Workflow {
                 if (Test-Path -LiteralPath $cand3) { $binPath = $cand3 }
             }
         }
+        if (-not $binPath -and -not $NoBuild -and -not $hasCargo) {
+            Set-UiProgress -Percent 20 -Status "Downloading latest prebuilt release..." -Hint "Rust is not installed locally; fetching standalone Windows binaries" -Indeterminate $true
+            [System.Windows.Forms.Application]::DoEvents()
+            try {
+                $dl = Get-PrebuiltReleaseForUi
+                $script:DownloadedStageDir = $dl.StageDir
+                $binPath = $dl.BinaryPath
+            }
+            catch {
+                Append-UiLog "Download failed: $($_.Exception.Message)"
+                Set-UiComplete -Success $false -StatusText "Could not download prebuilt release" -HintText $_.Exception.Message
+                return
+            }
+        }
         if (-not $binPath) {
             Append-UiLog "Could not locate built wws.exe binary."
-            Set-UiComplete -Success $false -StatusText "Release binaries not found" -HintText "Run without -NoBuild or run cargo build --release first."
+            Set-UiComplete -Success $false -StatusText "Release binaries not found" -HintText "Download a GitHub Release zip or install Rust and run again."
             return
         }
 
@@ -1005,6 +1062,9 @@ $form.Add_FormClosed({
     $uiTimer.Stop()
     $uiTimer.Dispose()
     Stop-ProgressPipe
+    if ($script:DownloadedStageDir -and (Test-Path -LiteralPath $script:DownloadedStageDir)) {
+        Remove-Item -LiteralPath $script:DownloadedStageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 })
 
 [void]$form.ShowDialog()

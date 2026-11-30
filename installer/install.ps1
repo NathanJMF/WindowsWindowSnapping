@@ -659,6 +659,50 @@ if (-not $InstallDir) {
 }
 $InstallDir = Normalize-DirectoryPath -PathValue $InstallDir
 
+function Get-PrebuiltReleaseBinary {
+    param(
+        [string]$RepoName = "NathanJMF/WindowsWindowSnapping"
+    )
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    }
+    catch { }
+
+    $stageDir = Join-Path $env:TEMP ("wws-release-dl-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+    try {
+        $headers = @{ "User-Agent" = "WindowsWindowSnapping-Installer" }
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$RepoName/releases/latest" -Headers $headers -TimeoutSec 15
+        $zipAssets = @($release.assets | Where-Object { $_.name -match '\.zip$' })
+        $asset = @($zipAssets | Where-Object { $_.name -match '^WindowsWindowSnapping-.*-win64\.zip$' }) | Select-Object -First 1
+        if (-not $asset -and $zipAssets.Count -eq 1) {
+            $asset = $zipAssets[0]
+        }
+        if (-not $asset) {
+            throw "No Windows release archive found in latest GitHub Release."
+        }
+
+        $zipPath = Join-Path $stageDir "release.zip"
+        $extractDir = Join-Path $stageDir "pkg"
+        Write-Host "[wws-install] Downloading prebuilt release $($asset.name) ($($release.tag_name))..."
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -Headers $headers -UseBasicParsing
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+
+        $exe = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "wws.exe" | Select-Object -First 1
+        if (-not $exe) {
+            throw "Downloaded release archive did not contain wws.exe."
+        }
+        return [PSCustomObject]@{
+            StageDir   = $stageDir
+            BinaryPath = $exe.FullName
+        }
+    }
+    catch {
+        Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
 $wasRunning = $false
 $hadExistingTask = $false
 $previousTaskXml = ""
@@ -666,6 +710,7 @@ $taskOverwritten = $false
 $previousLaunchExe = ""
 $stoppedExistingDaemon = $false
 $stagedBackups = @()
+$downloadedStageDir = ""
 $scriptExitCode = 0
 
 try {
@@ -681,9 +726,12 @@ try {
 
     # 1. Build release binaries as the normal user BEFORE any UAC elevation
     #    so cargo/rustup use the user's own toolchain and target/ stays user-owned.
+    #    If cargo is not installed and no local binaries exist, automatically
+    #    download the latest prebuilt GitHub Release.
     if (-not $BinaryPath) {
         $hasCargoToml = Test-Path -LiteralPath (Join-Path $repoRoot "Cargo.toml")
-        if (-not $NoBuild -and $hasCargoToml) {
+        $hasCargo = $null -ne (Get-Command cargo -ErrorAction SilentlyContinue)
+        if (-not $NoBuild -and $hasCargoToml -and $hasCargo) {
             if ($ForceBuild -or (Test-NeedsCargoBuild -Root $repoRoot)) {
                 Write-Host "[wws-install] Building release binaries (wws.exe + wwsw.exe)..."
                 Push-Location $repoRoot
@@ -706,6 +754,12 @@ try {
             $prebuilt = Join-Path $repoRoot "wws.exe"
             if (Test-Path -LiteralPath $prebuilt) {
                 $BinaryPath = $prebuilt
+            }
+            elseif (-not $NoBuild -and -not $hasCargo) {
+                Write-Host "[wws-install] Cargo is not installed; downloading prebuilt release binaries..."
+                $dl = Get-PrebuiltReleaseBinary
+                $downloadedStageDir = $dl.StageDir
+                $BinaryPath = $dl.BinaryPath
             }
         }
     }
@@ -1102,6 +1156,9 @@ catch {
 }
 finally {
     Close-InstallProgressPipe
+    if ($downloadedStageDir -and (Test-Path -LiteralPath $downloadedStageDir)) {
+        Remove-Item -LiteralPath $downloadedStageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     if ($PauseOnExit) {
         Write-Host ""
         Write-Host "Press any key to close..."

@@ -33,7 +33,7 @@ New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage "installer")
 try {
     Copy-Item (Join-Path $repoRoot "target\release\wws.exe") $stage
     Copy-Item (Join-Path $repoRoot "target\release\wwsw.exe") $stage
-    Copy-Item (Join-Path $repoRoot "Install.vbs"), (Join-Path $repoRoot "Uninstall.vbs"), (Join-Path $repoRoot "README.md"), (Join-Path $repoRoot "RULES.md") $stage
+    Copy-Item (Join-Path $repoRoot "Install.vbs"), (Join-Path $repoRoot "Uninstall.vbs"), (Join-Path $repoRoot "README.md"), (Join-Path $repoRoot "RULES.md"), (Join-Path $repoRoot "LICENSE") $stage
     Copy-Item (Join-Path $repoRoot "installer\install.ps1"), (Join-Path $repoRoot "installer\uninstall.ps1"), (Join-Path $repoRoot "installer\installer-ui.ps1"), (Join-Path $repoRoot "installer\install.cmd"), (Join-Path $repoRoot "installer\uninstall.cmd") (Join-Path $stage "installer")
     Set-Content -LiteralPath (Join-Path $stage "VERSION") -Value $Version -Encoding ASCII
 

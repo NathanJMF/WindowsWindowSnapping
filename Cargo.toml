@@ -3,6 +3,8 @@ name = "windows_window_snapping"
 version = "0.1.0"
 edition = "2021"
 description = "Ubuntu-style keyboard and mouse window snapping with smooth animations for Windows"
+license = "MIT"
+repository = "https://github.com/NathanJMF/WindowsWindowSnapping"
 
 [lib]
 name = "windows_window_snapping"

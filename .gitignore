@@ -1,12 +1,12 @@
-# Build outputs
+# Build & release outputs
 /target/
+/dist/
 __pycache__/
 *.pyc
 
-# Debug & VM test logs
+# Debug logs
 *.log
 *.jsonl
-/vm-test-logs/
 
 # OS / editor noise
 .DS_Store
