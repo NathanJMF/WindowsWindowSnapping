@@ -7,27 +7,41 @@
 //! never overwritten. On restore, only keys that still match what we wrote are
 //! restored (user modifications made in the meantime are preserved).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    BOOL, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, LPARAM, WPARAM,
+    BOOL, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, WPARAM,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
     REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageTimeoutW, SystemParametersInfoW, HWND_BROADCAST, SMTO_ABORTIFHUNG,
+    DispatchMessageW, GetForegroundWindow, GetMessageW, PeekMessageW, PostThreadMessageW,
+    SendMessageTimeoutW, SystemParametersInfoW, TranslateMessage, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MOVESIZESTART, HWND_BROADCAST, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG,
     SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETDOCKMOVING, SPI_GETSNAPSIZING,
     SPI_GETWINARRANGING, SPI_SETDOCKMOVING, SPI_SETSNAPSIZING, SPI_SETWINARRANGING,
-    SYSTEM_PARAMETERS_INFO_ACTION, WM_SETTINGCHANGE,
+    SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_QUIT, WM_SETTINGCHANGE,
 };
+
+use crate::core::trace::Tracer;
+use crate::win32::elevation::is_elevated;
+use crate::win32::window::is_foreground_elevated_inaccessible;
 
 const EXPLORER_ADVANCED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 const CONTROL_PANEL_DESKTOP_KEY: &str = r"Control Panel\Desktop";
@@ -487,11 +501,27 @@ fn save_atomic(path: &Path, saved: &SavedSettings) -> Result<(), String> {
     Ok(())
 }
 
+/// Which native Windows SPI snap flags were originally enabled by the user and
+/// can be temporarily restored in-memory while an elevated window has focus on
+/// a non-elevated (`-Standard`) `wws` instance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PassthroughFlags {
+    pub win_arranging: bool,
+    pub dock_moving: bool,
+    pub snap_sizing: bool,
+}
+
+impl PassthroughFlags {
+    pub fn any(self) -> bool {
+        self.win_arranging || self.dock_moving || self.snap_sizing
+    }
+}
+
 pub(crate) fn apply_with_backend(
     backend: &dyn SettingsBackend,
     path: &Path,
     full_disable_snap: bool,
-) -> Result<(), String> {
+) -> Result<PassthroughFlags, String> {
     // 1. Load existing backup if present (e.g. restart after crash) and NEVER
     //    overwrite any already-recorded original values.
     let mut saved = load_saved(path)?.unwrap_or_default();
@@ -521,6 +551,12 @@ pub(crate) fn apply_with_backend(
         }
     }
 
+    let passthrough = PassthroughFlags {
+        win_arranging: full_disable_snap && saved.win_arranging == Some(true),
+        dock_moving: saved.dock_moving == Some(true),
+        snap_sizing: saved.snap_sizing == Some(true),
+    };
+
     // 2. Persist ALL originals BEFORE mutating a single OS setting.
     save_atomic(path, &saved)?;
 
@@ -545,7 +581,7 @@ pub(crate) fn apply_with_backend(
         return Err(err);
     }
     backend.broadcast_setting_change();
-    Ok(())
+    Ok(passthrough)
 }
 
 pub(crate) fn restore_with_backend(
@@ -714,6 +750,7 @@ pub struct SettingsGuard {
     path: PathBuf,
     active: bool,
     quiet_on_drop: bool,
+    passthrough_flags: PassthroughFlags,
 }
 
 impl SettingsGuard {
@@ -732,12 +769,21 @@ impl SettingsGuard {
 
     /// Same as [`Self::apply`], using a custom backup file path.
     pub fn apply_with_path(path: PathBuf, full_disable_snap: bool) -> Result<Self, String> {
-        apply_with_backend(&Win32SettingsBackend::LIVE, &path, full_disable_snap)?;
+        let passthrough_flags =
+            apply_with_backend(&Win32SettingsBackend::LIVE, &path, full_disable_snap)?;
         Ok(Self {
             path,
             active: true,
             quiet_on_drop: false,
+            passthrough_flags,
         })
+    }
+
+    /// Returns which native Windows SPI snap flags were originally enabled and
+    /// may be temporarily restored in-memory while an elevated window is focused
+    /// on a non-elevated install.
+    pub fn passthrough_flags(&self) -> PassthroughFlags {
+        self.passthrough_flags
     }
 
     /// Explicitly restores original settings, broadcasts `WM_SETTINGCHANGE`,
@@ -784,6 +830,257 @@ impl Drop for SettingsGuard {
         if self.active {
             let _ = self.restore_inner(!self.quiet_on_drop);
         }
+    }
+}
+
+/// Volatile (in-memory only, zero registry writes, zero broadcasts) SPI setter
+/// used to temporarily re-enable Windows native snapping while an elevated
+/// window is focused on a non-elevated install.
+pub(crate) trait PassthroughSpiBackend {
+    fn set_spi_volatile(&self, action: SYSTEM_PARAMETERS_INFO_ACTION, value: bool);
+}
+
+struct VolatileWin32SpiBackend;
+
+impl PassthroughSpiBackend for VolatileWin32SpiBackend {
+    fn set_spi_volatile(&self, action: SYSTEM_PARAMETERS_INFO_ACTION, value: bool) {
+        let _ = unsafe {
+            SystemParametersInfoW(
+                action,
+                u32::from(value),
+                None,
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+    }
+}
+
+/// Pure, unit-testable state machine toggling volatile Windows SPI snap flags
+/// when focus enters/leaves an elevated window on a non-elevated `wws` instance.
+pub(crate) struct PassthroughController<B: PassthroughSpiBackend> {
+    flags: PassthroughFlags,
+    active: bool,
+    backend: B,
+}
+
+impl<B: PassthroughSpiBackend> PassthroughController<B> {
+    pub fn new(flags: PassthroughFlags, backend: B) -> Self {
+        Self {
+            flags,
+            active: false,
+            backend,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Transitions passthrough state if needed. Returns `true` if a transition
+    /// occurred.
+    pub fn set_elevated_focus(&mut self, elevated_focused: bool) -> bool {
+        if elevated_focused == self.active || !self.flags.any() {
+            return false;
+        }
+        if elevated_focused {
+            // Enable SPI_SETWINARRANGING first so Windows accepts re-enabling
+            // SPI_SETDOCKMOVING and SPI_SETSNAPSIZING.
+            if self.flags.win_arranging {
+                self.backend.set_spi_volatile(SPI_SETWINARRANGING, true);
+            }
+            if self.flags.dock_moving {
+                self.backend.set_spi_volatile(SPI_SETDOCKMOVING, true);
+            }
+            if self.flags.snap_sizing {
+                self.backend.set_spi_volatile(SPI_SETSNAPSIZING, true);
+            }
+        } else {
+            if self.flags.dock_moving {
+                self.backend.set_spi_volatile(SPI_SETDOCKMOVING, false);
+            }
+            if self.flags.snap_sizing {
+                self.backend.set_spi_volatile(SPI_SETSNAPSIZING, false);
+            }
+            if self.flags.win_arranging {
+                self.backend.set_spi_volatile(SPI_SETWINARRANGING, false);
+            }
+        }
+        self.active = elevated_focused;
+        true
+    }
+}
+
+struct PassthroughThreadState {
+    controller: PassthroughController<VolatileWin32SpiBackend>,
+    tracer: Arc<Tracer>,
+}
+
+thread_local! {
+    static PASSTHROUGH_STATE: RefCell<Option<PassthroughThreadState>> = const { RefCell::new(None) };
+}
+
+fn evaluate_passthrough_for_hwnd(hwnd: HWND) {
+    let elevated_target = !hwnd.0.is_null() && is_foreground_elevated_inaccessible(hwnd);
+    PASSTHROUGH_STATE.with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            if state.controller.set_elevated_focus(elevated_target) {
+                state.tracer.trace(
+                    "elevated-snap-passthrough",
+                    json!({
+                        "active": elevated_target,
+                        "hwnd": hwnd.0 as isize,
+                    }),
+                );
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn passthrough_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _time: u32,
+) {
+    if event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MOVESIZESTART {
+        evaluate_passthrough_for_hwnd(hwnd);
+    }
+}
+
+/// RAII focus watcher that temporarily restores regular Windows snapping
+/// (volatile in-memory SPI flags only) while an elevated window has focus on a
+/// non-elevated (`-Standard`) install, and re-disables it as soon as focus
+/// returns to a normal app.
+///
+/// Must be stopped/dropped BEFORE [`SettingsGuard::restore`].
+pub struct ElevatedSnapPassthrough {
+    thread_id: u32,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl ElevatedSnapPassthrough {
+    /// Starts the focus watcher when running non-elevated and at least one
+    /// original Windows snap SPI flag was enabled. Returns `None` when running
+    /// elevated (since elevated `wws` snaps Admin windows directly) or when no
+    /// native snap flags were originally enabled.
+    pub fn start(flags: PassthroughFlags, tracer: Arc<Tracer>) -> Option<Self> {
+        if is_elevated() || !flags.any() {
+            return None;
+        }
+
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
+        let join_handle = thread::Builder::new()
+            .name("wws-elevated-snap".to_string())
+            .spawn(move || {
+                let mut msg = MSG::default();
+                unsafe {
+                    let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
+                }
+
+                PASSTHROUGH_STATE.with(|cell| {
+                    *cell.borrow_mut() = Some(PassthroughThreadState {
+                        controller: PassthroughController::new(flags, VolatileWin32SpiBackend),
+                        tracer,
+                    });
+                });
+
+                let hook_fg = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        None,
+                        Some(passthrough_win_event_proc),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    )
+                };
+                let hook_move = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_MOVESIZESTART,
+                        EVENT_SYSTEM_MOVESIZESTART,
+                        None,
+                        Some(passthrough_win_event_proc),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    )
+                };
+
+                if hook_fg.is_invalid() && hook_move.is_invalid() {
+                    PASSTHROUGH_STATE.with(|cell| {
+                        *cell.borrow_mut() = None;
+                    });
+                    let _ = ready_tx.send(Err("SetWinEventHook failed".to_string()));
+                    return;
+                }
+
+                // Sync initial state against whichever window is currently focused.
+                let initial_fg = unsafe { GetForegroundWindow() };
+                evaluate_passthrough_for_hwnd(initial_fg);
+
+                let tid = unsafe { GetCurrentThreadId() };
+                let _ = ready_tx.send(Ok(tid));
+
+                loop {
+                    let ret = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
+                    if ret.0 <= 0 {
+                        break;
+                    }
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+
+                unsafe {
+                    if !hook_fg.is_invalid() {
+                        let _ = UnhookWinEvent(hook_fg);
+                    }
+                    if !hook_move.is_invalid() {
+                        let _ = UnhookWinEvent(hook_move);
+                    }
+                }
+
+                // Ensure volatile SPI flags return to disabled BEFORE
+                // SettingsGuard::restore inspects them.
+                PASSTHROUGH_STATE.with(|cell| {
+                    if let Some(mut state) = cell.borrow_mut().take() {
+                        state.controller.set_elevated_focus(false);
+                    }
+                });
+            })
+            .ok()?;
+
+        match ready_rx.recv() {
+            Ok(Ok(thread_id)) => Some(Self {
+                thread_id,
+                join_handle: Some(join_handle),
+            }),
+            _ => {
+                let _ = join_handle.join();
+                None
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(handle) = self.join_handle.take() {
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ElevatedSnapPassthrough {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -1022,5 +1319,96 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    struct RecordingSpiBackend {
+        calls: RefCell<Vec<(u32, bool)>>,
+    }
+
+    impl RecordingSpiBackend {
+        fn new() -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl PassthroughSpiBackend for RecordingSpiBackend {
+        fn set_spi_volatile(&self, action: SYSTEM_PARAMETERS_INFO_ACTION, value: bool) {
+            self.calls.borrow_mut().push((action.0, value));
+        }
+    }
+
+    #[test]
+    fn passthrough_controller_orders_spi_enables_and_disables_and_is_idempotent() {
+        let flags = PassthroughFlags {
+            win_arranging: true,
+            dock_moving: true,
+            snap_sizing: true,
+        };
+        let mut ctrl = PassthroughController::new(flags, RecordingSpiBackend::new());
+        assert!(!ctrl.is_active());
+
+        // Redundant false before ever active emits zero SPI calls.
+        assert!(!ctrl.set_elevated_focus(false));
+        assert!(ctrl.backend.calls.borrow().is_empty());
+
+        // Entering elevated focus enables SPI_SETWINARRANGING first, then dock/snap.
+        assert!(ctrl.set_elevated_focus(true));
+        assert!(ctrl.is_active());
+        assert_eq!(
+            *ctrl.backend.calls.borrow(),
+            vec![
+                (SPI_SETWINARRANGING.0, true),
+                (SPI_SETDOCKMOVING.0, true),
+                (SPI_SETSNAPSIZING.0, true),
+            ]
+        );
+
+        // Redundant true emits zero extra calls.
+        ctrl.backend.calls.borrow_mut().clear();
+        assert!(!ctrl.set_elevated_focus(true));
+        assert!(ctrl.backend.calls.borrow().is_empty());
+
+        // Leaving elevated focus disables dock/snap first, then SPI_SETWINARRANGING last.
+        assert!(ctrl.set_elevated_focus(false));
+        assert!(!ctrl.is_active());
+        assert_eq!(
+            *ctrl.backend.calls.borrow(),
+            vec![
+                (SPI_SETDOCKMOVING.0, false),
+                (SPI_SETSNAPSIZING.0, false),
+                (SPI_SETWINARRANGING.0, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn passthrough_controller_respects_user_originally_disabled_flags() {
+        let path = temp_backup_path("partial_passthrough");
+        let _ = fs::remove_file(&path);
+        let mock = MockBackend::new_default_win11();
+        mock.set_spi_bool(SPI_SETSNAPSIZING, false).unwrap();
+
+        let flags = apply_with_backend(&mock, &path, true).unwrap();
+        assert_eq!(
+            flags,
+            PassthroughFlags {
+                win_arranging: true,
+                dock_moving: true,
+                snap_sizing: false,
+            }
+        );
+
+        let mut ctrl = PassthroughController::new(flags, RecordingSpiBackend::new());
+        assert!(ctrl.set_elevated_focus(true));
+        assert_eq!(
+            *ctrl.backend.calls.borrow(),
+            vec![
+                (SPI_SETWINARRANGING.0, true),
+                (SPI_SETDOCKMOVING.0, true),
+            ]
+        );
+        let _ = fs::remove_file(&path);
     }
 }

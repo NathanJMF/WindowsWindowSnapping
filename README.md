@@ -16,7 +16,7 @@ Re-running the installer automatically **updates an existing installation in pla
   ```
 
 What the installer does automatically:
-1. Lets you choose between **Standard install** (no UAC prompt, installs to `%LOCALAPPDATA%\WindowsWindowSnapping`, snaps all regular apps) and **Full install (Admin)** (one-time UAC prompt, installs to `%ProgramFiles%\WindowsWindowSnapping`, also snaps elevated apps like Task Manager and Admin terminals without UAC prompts at sign-in).
+1. Lets you choose between **Standard install** (no UAC prompt, installs to `%LOCALAPPDATA%\WindowsWindowSnapping`, gives all regular apps Ubuntu snapping while automatically keeping regular Windows snapping for elevated Admin windows) and **Full install (Admin)** (one-time UAC prompt, installs to `%ProgramFiles%\WindowsWindowSnapping`, gives elevated apps like Task Manager and Admin terminals Ubuntu snapping too without UAC prompts at sign-in).
 2. Builds standalone zero-dependency `wws.exe` + zero-console `wwsw.exe` (skipping the build if binaries are already up to date, or downloading the latest GitHub Release automatically when Rust is not installed or when run via `web-install.ps1`).
 3. Installs `wws.exe`, `wwsw.exe`, and a self-contained uninstaller into `%LOCALAPPDATA%\WindowsWindowSnapping` (Standard) or `%ProgramFiles%\WindowsWindowSnapping` (Full/Admin, keeping elevated binaries out of user-writable folders). Per-user settings backups always live in `%LOCALAPPDATA%\WindowsWindowSnapping\saved-settings.json`.
 4. Registers:

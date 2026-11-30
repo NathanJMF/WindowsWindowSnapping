@@ -54,8 +54,8 @@ use crate::win32::{
     is_logon_task_installed, is_maximized, is_resizable, is_snappable, is_valid_window,
     monitor_index_for_window, normal_rect, place_window, place_window_with_monitors,
     read_current_snap_settings, restore_all_window_corners, restore_saved_settings,
-    restore_window_corners, uninstall_logon_task, visible_rect, window_class_name, KeyboardHook,
-    SettingsGuard, SnapCommand, DEFAULT_FULL_DISABLE_SNAP,
+    restore_window_corners, uninstall_logon_task, visible_rect, window_class_name,
+    ElevatedSnapPassthrough, KeyboardHook, SettingsGuard, SnapCommand, DEFAULT_FULL_DISABLE_SNAP,
 };
 
 /// Named per-session mutex ensuring at most one `wws`/`wwsw` daemon runs per
@@ -758,11 +758,16 @@ fn run_event_loop(
 ) -> Result<(), String> {
     // 1. Disable Windows native snap overlays/flyouts with crash-safe RAII restore.
     let mut settings_guard = SettingsGuard::apply(opts.full_disable_snap)?;
+    // 1b. On non-elevated installs, temporarily pass through regular Windows
+    //     snapping whenever an elevated (Admin) window has focus.
+    let mut elevated_passthrough =
+        ElevatedSnapPassthrough::start(settings_guard.passthrough_flags(), Arc::clone(&tracer));
     tracer.trace(
         "startup",
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "elevated": is_elevated(),
+            "elevatedSnapPassthrough": elevated_passthrough.is_some(),
             "noAnimate": opts.no_animate,
             "safeAnimation": opts.safe_animation,
             "fullDisableSnap": opts.full_disable_snap,
@@ -907,6 +912,9 @@ fn run_event_loop(
     keyboard_hook.stop();
     if let Some(mut ctrl) = mouse_controller.take() {
         ctrl.stop();
+    }
+    if let Some(mut passthrough) = elevated_passthrough.take() {
+        passthrough.stop();
     }
     drop(event_tx);
     if let Some(handle) = key_fwd_thread {

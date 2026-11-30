@@ -27,12 +27,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_MENU, VK_NONAME, VK_RCONTROL, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG,
-    PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, PeekMessageW,
+    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
+    KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::core::engine::Direction;
+use crate::win32::elevation::is_elevated;
+use crate::win32::window::is_foreground_elevated_inaccessible;
 
 /// Tag placed in `KEYBDINPUT::dwExtraInfo` so our hook immediately recognizes
 /// its own injected `VK_NONAME` mask key.
@@ -206,6 +209,15 @@ unsafe extern "system" fn low_level_keyboard_proc(
     let ctrl_down = is_vk_down(VK_CONTROL) || is_vk_down(VK_LCONTROL) || is_vk_down(VK_RCONTROL);
     let alt_down = is_vk_down(VK_MENU) || is_vk_down(VK_LMENU) || is_vk_down(VK_RMENU);
     let other_mods = shift_down || ctrl_down || alt_down;
+
+    // On a non-elevated install, never swallow Win+Arrow when an elevated window
+    // is focused so Windows' built-in snapping can still handle it.
+    if is_key_down && win_down && !other_mods && !is_elevated() {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() && is_foreground_elevated_inaccessible(fg) {
+            return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+        }
+    }
 
     let action = HOOK_STATE.with(|cell| {
         let mut guard = cell.borrow_mut();

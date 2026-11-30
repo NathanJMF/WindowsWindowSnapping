@@ -22,8 +22,8 @@ pub use elevation::{
 pub use keyboard::{KeyboardHook, SnapCommand};
 pub use settings::{
     default_backup_path, has_saved_backup, read_current_snap_settings, restore_saved_settings,
-    SavedRegSz, SavedSettings, SettingsGuard, SnapSettingsSnapshot, DEFAULT_FULL_DISABLE_SNAP,
-    EXPLORER_ADVANCED_DWORD_VALUES,
+    ElevatedSnapPassthrough, PassthroughFlags, SavedRegSz, SavedSettings, SettingsGuard,
+    SnapSettingsSnapshot, DEFAULT_FULL_DISABLE_SNAP, EXPLORER_ADVANCED_DWORD_VALUES,
 };
 pub use window::{
     compensate_for_insets, compute_insets, flush_border_adjusted_rect, foreground_window,

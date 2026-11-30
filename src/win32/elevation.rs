@@ -13,6 +13,7 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::{PCWSTR, PWSTR};
@@ -98,27 +99,30 @@ impl Drop for TempFileGuard {
 }
 
 /// Returns `true` if the current process is running with an elevated
-/// (Administrator) security token.
+/// (Administrator) security token. Cached for the lifetime of the process.
 pub fn is_elevated() -> bool {
-    let mut token_raw = HANDLE::default();
-    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) };
-    if ok.is_err() {
-        return false;
-    }
-    let token = OwnedHandle(token_raw);
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let mut token_raw = HANDLE::default();
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) };
+        if ok.is_err() {
+            return false;
+        }
+        let token = OwnedHandle(token_raw);
 
-    let mut elevation = TOKEN_ELEVATION::default();
-    let mut returned_len: u32 = 0;
-    let res = unsafe {
-        GetTokenInformation(
-            token.0,
-            TokenElevation,
-            Some((&mut elevation as *mut TOKEN_ELEVATION).cast::<c_void>()),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut returned_len,
-        )
-    };
-    res.is_ok() && elevation.TokenIsElevated != 0
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned_len: u32 = 0;
+        let res = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenElevation,
+                Some((&mut elevation as *mut TOKEN_ELEVATION).cast::<c_void>()),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned_len,
+            )
+        };
+        res.is_ok() && elevation.TokenIsElevated != 0
+    })
 }
 
 /// Returns `true` if the `WindowsWindowSnapping` logon task is currently
