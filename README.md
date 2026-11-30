@@ -8,7 +8,7 @@ Ubuntu-style keyboard (`Win+Arrow`) and mouse window snapping with smooth DWM re
 
 Re-running the installer automatically **updates an existing installation in place** (stops the running daemon, replaces the binaries atomically, refreshes the logon task and shortcuts, and restarts `wwsw.exe`).
 
-- **From a GitHub Release (zero prerequisites):** download and extract `WindowsWindowSnapping-v*-win64.zip` from [Releases](https://github.com/NathanJMF/WindowsWindowSnapping/releases/latest) and double-click **`Install.vbs`** (shows a clean progress window + single UAC prompt with no CMD/PowerShell windows).
+- **From a GitHub Release (zero prerequisites):** download and extract `WindowsWindowSnapping-v*-win64.zip` from [Releases](https://github.com/NathanJMF/WindowsWindowSnapping/releases/latest) and double-click **`Install.vbs`** (shows a clean setup window where you can pick **Standard — no Admin** or **Full — also snap Admin apps**, with no CMD/PowerShell windows).
 - **From a local clone:** double-click **`Install.vbs`** (builds locally if Rust is installed, or downloads the latest prebuilt release automatically if not; CLI options live in `installer\install.cmd` / `installer\install.ps1`, e.g. `.\installer\install.cmd -Standard`).
 - **From any Windows PC (one-line PowerShell):**
   ```powershell
@@ -16,9 +16,9 @@ Re-running the installer automatically **updates an existing installation in pla
   ```
 
 What the installer does automatically:
-1. Builds standalone zero-dependency `wws.exe` + zero-console `wwsw.exe` (skipping the build if binaries are already up to date, or downloading the latest GitHub Release when run via `web-install.ps1`).
-2. Prompts once for Windows UAC elevation (pass `-Standard` for a non-elevated install) so snapping also works on Administrator apps like Task Manager and elevated terminals without UAC prompts at sign-in.
-3. Installs `wws.exe`, `wwsw.exe`, and a self-contained uninstaller into `%ProgramFiles%\WindowsWindowSnapping` (for the default elevated install, keeping elevated binaries out of user-writable folders) or `%LOCALAPPDATA%\WindowsWindowSnapping` (for `-Standard`). Per-user settings backups always live in `%LOCALAPPDATA%\WindowsWindowSnapping\saved-settings.json`.
+1. Lets you choose between **Standard install** (no UAC prompt, installs to `%LOCALAPPDATA%\WindowsWindowSnapping`, snaps all regular apps) and **Full install (Admin)** (one-time UAC prompt, installs to `%ProgramFiles%\WindowsWindowSnapping`, also snaps elevated apps like Task Manager and Admin terminals without UAC prompts at sign-in).
+2. Builds standalone zero-dependency `wws.exe` + zero-console `wwsw.exe` (skipping the build if binaries are already up to date, or downloading the latest GitHub Release automatically when Rust is not installed or when run via `web-install.ps1`).
+3. Installs `wws.exe`, `wwsw.exe`, and a self-contained uninstaller into `%LOCALAPPDATA%\WindowsWindowSnapping` (Standard) or `%ProgramFiles%\WindowsWindowSnapping` (Full/Admin, keeping elevated binaries out of user-writable folders). Per-user settings backups always live in `%LOCALAPPDATA%\WindowsWindowSnapping\saved-settings.json`.
 4. Registers:
    - Logon scheduled task (`WindowsWindowSnapping` → silent `wwsw.exe run`)
    - **Windows Settings → Apps → Installed Apps** entry (`Windows Window Snapping`)
@@ -51,7 +51,7 @@ What the uninstaller does automatically:
   - `Win+Down` never minimizes; `Win+Up` twice at the top outer edge maximizes locally.
   - `Win+Shift+Arrow` is left untouched for Windows' native monitor jump.
 - **Ubuntu-style mouse snapping (full, all 4 halves, all 4 quarters)**:
-  - Top edge center 20% = Full (maximize); left/right top-edge bands outside the center 20% = **Top half**; Left/Right/Bottom edges = halves; 4 corners = quarters; interior = none.
+  - Top edge middle third = Full (maximize); left/right top-edge bands outside the middle third = **Top half**; Left/Right/Bottom edges = halves; 4 corners = quarters; interior = none.
   - Translucent click-through frosted rounded preview overlay that never steals focus.
   - Shared-edge dwell filtering so casually dragging across monitors never false-triggers.
   - Drag-from-maximize and drag-out untiling restore pre-snap `untiled_rect` anchored proportionally under the cursor.

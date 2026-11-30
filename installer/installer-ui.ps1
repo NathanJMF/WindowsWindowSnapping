@@ -171,6 +171,187 @@ public class WwsProgressBar : Control {
         }
     }
 }
+
+public class WwsOptionCard : Control {
+    private bool _selected = false;
+    private bool _hovered = false;
+
+    public string TitleText { get; set; }
+    public string BadgeText { get; set; }
+    public string DescriptionText { get; set; }
+    public Color CardBg { get; set; }
+    public Color CardHoverBg { get; set; }
+    public Color CardSelectedBg { get; set; }
+    public Color CardBorder { get; set; }
+    public Color AccentColor { get; set; }
+    public Color TitleColor { get; set; }
+    public Color MutedColor { get; set; }
+    public Color BadgeBg { get; set; }
+    public Color BadgeFg { get; set; }
+    public bool IsLightTheme { get; set; }
+
+    public WwsOptionCard() {
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        TabStop = true;
+        Cursor = Cursors.Hand;
+        TitleText = "";
+        BadgeText = "";
+        DescriptionText = "";
+    }
+
+    public bool Selected {
+        get { return _selected; }
+        set {
+            if (_selected != value) {
+                _selected = value;
+                Invalidate();
+            }
+        }
+    }
+
+    protected override void OnEnabledChanged(EventArgs e) {
+        base.OnEnabledChanged(e);
+        Cursor = Enabled ? Cursors.Hand : Cursors.Default;
+        TabStop = Enabled;
+        if (!Enabled) _hovered = false;
+        Invalidate();
+    }
+
+    protected override void OnMouseEnter(EventArgs e) {
+        base.OnMouseEnter(e);
+        if (Enabled) {
+            _hovered = true;
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseLeave(EventArgs e) {
+        base.OnMouseLeave(e);
+        _hovered = false;
+        Invalidate();
+    }
+
+    protected override void OnGotFocus(EventArgs e) {
+        base.OnGotFocus(e);
+        Invalidate();
+    }
+
+    protected override void OnLostFocus(EventArgs e) {
+        base.OnLostFocus(e);
+        Invalidate();
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e) {
+        base.OnMouseDown(e);
+        if (Enabled && e.Button == MouseButtons.Left) {
+            Focus();
+        }
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e) {
+        base.OnKeyDown(e);
+        if (Enabled && (e.KeyCode == Keys.Space || e.KeyCode == Keys.Enter)) {
+            OnClick(EventArgs.Empty);
+            e.Handled = true;
+        }
+    }
+
+    private static GraphicsPath RoundedRect(RectangleF r, float radius) {
+        GraphicsPath p = new GraphicsPath();
+        float d = Math.Min(radius * 2f, Math.Min(r.Width, r.Height));
+        if (d <= 0.5f) {
+            p.AddRectangle(r);
+            return p;
+        }
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+        float s = Math.Max(1f, g.DpiX / 96f);
+        float borderW = (_selected && Enabled) ? (2f * s) : (1f * s);
+        float inset = borderW / 2f + 0.5f;
+        RectangleF cardRect = new RectangleF(inset, inset, Width - inset * 2f - 0.5f, Height - inset * 2f - 0.5f);
+        float radius = 8f * s;
+
+        Color fillColor = !Enabled ? CardBg : (_selected ? CardSelectedBg : (_hovered ? CardHoverBg : CardBg));
+        Color strokeColor = !Enabled ? CardBorder : (_selected ? AccentColor : (Focused ? AccentColor : CardBorder));
+
+        using (GraphicsPath path = RoundedRect(cardRect, radius))
+        using (SolidBrush bgBrush = new SolidBrush(fillColor))
+        using (Pen borderPen = new Pen(strokeColor, borderW)) {
+            g.FillPath(bgBrush, path);
+            g.DrawPath(borderPen, path);
+        }
+
+        // Radio indicator circle
+        float radioSize = 16f * s;
+        float radioX = 14f * s;
+        float radioY = 17f * s;
+        RectangleF radioRect = new RectangleF(radioX, radioY, radioSize, radioSize);
+        if (_selected && Enabled) {
+            using (SolidBrush rb = new SolidBrush(AccentColor)) {
+                g.FillEllipse(rb, radioRect);
+            }
+            float dotSize = 6.5f * s;
+            float dotOffset = (radioSize - dotSize) / 2f;
+            using (SolidBrush db = new SolidBrush(Color.White)) {
+                g.FillEllipse(db, radioX + dotOffset, radioY + dotOffset, dotSize, dotSize);
+            }
+        } else {
+            Color ringColor = Enabled ? MutedColor : CardBorder;
+            using (Pen rp = new Pen(ringColor, 1.5f * s)) {
+                g.DrawEllipse(rp, radioRect);
+            }
+        }
+
+        float textX = 40f * s;
+        float titleY = 13f * s;
+        Color titleDrawColor = Enabled ? TitleColor : MutedColor;
+        Color descDrawColor = Enabled ? MutedColor : Color.FromArgb(145, MutedColor);
+
+        using (Font titleFont = new Font("Segoe UI Semibold", 9.8f, FontStyle.Regular))
+        using (Font badgeFont = new Font("Segoe UI Semibold", 7.6f, FontStyle.Regular))
+        using (Font descFont = new Font("Segoe UI", 8.5f, FontStyle.Regular))
+        using (SolidBrush titleBrush = new SolidBrush(titleDrawColor))
+        using (SolidBrush descBrush = new SolidBrush(descDrawColor))
+        using (StringFormat sf = new StringFormat(StringFormatFlags.LineLimit)) {
+            sf.Trimming = StringTrimming.EllipsisCharacter;
+            g.DrawString(TitleText, titleFont, titleBrush, textX, titleY);
+
+            if (!string.IsNullOrEmpty(BadgeText)) {
+                SizeF titleSize = g.MeasureString(TitleText, titleFont);
+                SizeF badgeSize = g.MeasureString(BadgeText, badgeFont);
+                float pillX = textX + titleSize.Width + 6f * s;
+                float pillH = Math.Max(18f * s, badgeSize.Height + 3f * s);
+                float pillW = badgeSize.Width + 10f * s;
+                float pillY = titleY + (titleSize.Height - pillH) / 2f - 0.5f * s;
+                if (pillX + pillW < Width - 10f * s) {
+                    RectangleF pillRect = new RectangleF(pillX, pillY, pillW, pillH);
+                    Color pBg = Enabled ? BadgeBg : CardBorder;
+                    Color pFg = Enabled ? BadgeFg : MutedColor;
+                    using (GraphicsPath pillPath = RoundedRect(pillRect, pillH / 2f))
+                    using (SolidBrush pb = new SolidBrush(pBg))
+                    using (SolidBrush pfb = new SolidBrush(pFg)) {
+                        g.FillPath(pb, pillPath);
+                        g.DrawString(BadgeText, badgeFont, pfb, pillX + 5f * s, pillY + (pillH - badgeSize.Height) / 2f);
+                    }
+                }
+            }
+
+            RectangleF descRect = new RectangleF(textX, 37f * s, Width - textX - 14f * s, Height - 43f * s);
+            g.DrawString(DescriptionText, descFont, descBrush, descRect, sf);
+        }
+    }
+}
 '@
 
 [WwsUiNative]::EnablePerMonitorDpi()
@@ -252,6 +433,78 @@ function Test-NeedsElevationForUninstall {
     return $false
 }
 
+function Test-HasExistingElevatedInstall {
+    $pfDir = Join-Path $env:ProgramFiles "WindowsWindowSnapping"
+    if ((Test-Path -LiteralPath (Join-Path $pfDir "wws.exe")) -or
+        (Test-Path -LiteralPath (Join-Path $pfDir "wwsw.exe"))) {
+        return $true
+    }
+
+    try {
+        $svc = New-Object -ComObject Schedule.Service
+        $svc.Connect()
+        $folder = $svc.GetFolder("\")
+        foreach ($tn in @("WindowsWindowSnapping", "WindowsWindowSnapping-Elevated")) {
+            try {
+                $t = $folder.GetTask($tn)
+                if ($t.Definition.Principal.RunLevel -eq 1 -or $t.Xml -match '<RunLevel>\s*HighestAvailable\s*</RunLevel>') {
+                    return $true
+                }
+            }
+            catch {
+                if ($_.Exception.HResult -eq -2147024891) { return $true }
+            }
+        }
+    }
+    catch { }
+
+    try {
+        $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+        $procs = @(Get-Process -Name "wwsw", "wws" -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId })
+        foreach ($p in $procs) {
+            try {
+                $null = $p.get_Handle()
+            }
+            catch {
+                return $true
+            }
+            finally {
+                try { $p.Dispose() } catch { }
+            }
+        }
+    }
+    catch { }
+
+    $uninstallRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\WindowsWindowSnapping"
+    if (Test-Path -LiteralPath $uninstallRegPath) {
+        try {
+            $loc = (Get-ItemProperty -LiteralPath $uninstallRegPath -Name "InstallLocation" -ErrorAction SilentlyContinue).InstallLocation
+            $pfRoot = [System.IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\')
+            if ($loc) {
+                $norm = [System.IO.Path]::GetFullPath($loc).TrimEnd('\')
+                if ($norm.StartsWith("$pfRoot\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                    return $true
+                }
+            }
+        }
+        catch { }
+    }
+
+    return $false
+}
+
+function Blend-Color {
+    param(
+        [System.Drawing.Color]$Base,
+        [System.Drawing.Color]$Tint,
+        [double]$Alpha
+    )
+    $r = [int][Math]::Round($Base.R * (1.0 - $Alpha) + $Tint.R * $Alpha)
+    $g = [int][Math]::Round($Base.G * (1.0 - $Alpha) + $Tint.G * $Alpha)
+    $b = [int][Math]::Round($Base.B * (1.0 - $Alpha) + $Tint.B * $Alpha)
+    return [System.Drawing.Color]::FromArgb(255, [Math]::Max(0, [Math]::Min(255, $r)), [Math]::Max(0, [Math]::Min(255, $g)), [Math]::Max(0, [Math]::Min(255, $b)))
+}
+
 function Resolve-ScriptPaths {
     $scriptDir = $PSScriptRoot
     $installPs1 = Join-Path $scriptDir "install.ps1"
@@ -279,7 +532,11 @@ $accentColor = [WwsUiNative]::GetAccentColor()
 # Theme palette matching Windows 11 Mica/Fluent surface colors.
 if ($isLight) {
     $bgColor = [System.Drawing.Color]::FromArgb(255, 249, 249, 249)
-    $panelColor = [System.Drawing.Color]::FromArgb(255, 240, 240, 243)
+    $panelColor = [System.Drawing.Color]::FromArgb(255, 242, 242, 245)
+    $cardHoverColor = [System.Drawing.Color]::FromArgb(255, 236, 236, 241)
+    $cardSelectedColor = Blend-Color -Base $bgColor -Tint $accentColor -Alpha 0.08
+    $badgeBg = Blend-Color -Base $bgColor -Tint $accentColor -Alpha 0.14
+    $badgeFg = $accentColor
     $fgColor = [System.Drawing.Color]::FromArgb(255, 24, 24, 27)
     $mutedColor = [System.Drawing.Color]::FromArgb(255, 96, 96, 104)
     $trackColor = [System.Drawing.Color]::FromArgb(255, 224, 224, 228)
@@ -292,6 +549,10 @@ if ($isLight) {
 else {
     $bgColor = [System.Drawing.Color]::FromArgb(255, 32, 32, 34)
     $panelColor = [System.Drawing.Color]::FromArgb(255, 40, 40, 44)
+    $cardHoverColor = [System.Drawing.Color]::FromArgb(255, 48, 48, 54)
+    $cardSelectedColor = Blend-Color -Base $panelColor -Tint $accentColor -Alpha 0.16
+    $badgeBg = Blend-Color -Base $panelColor -Tint $accentColor -Alpha 0.24
+    $badgeFg = Blend-Color -Base $accentColor -Tint ([System.Drawing.Color]::White) -Alpha 0.45
     $fgColor = [System.Drawing.Color]::FromArgb(255, 244, 244, 246)
     $mutedColor = [System.Drawing.Color]::FromArgb(255, 166, 166, 174)
     $trackColor = [System.Drawing.Color]::FromArgb(255, 58, 58, 64)
@@ -302,14 +563,23 @@ else {
     $errorColor = [System.Drawing.Color]::FromArgb(255, 240, 113, 103)
 }
 
+$hasElevatedInstall = $false
+$hasStandardInstall = $false
 $isUpdate = $false
 if ($Mode -eq "Install") {
-    $pfDir = Join-Path $env:ProgramFiles "WindowsWindowSnapping"
+    $hasElevatedInstall = Test-HasExistingElevatedInstall
     $localDir = Join-Path $env:LOCALAPPDATA "WindowsWindowSnapping"
-    if ((Test-Path -LiteralPath (Join-Path $pfDir "wws.exe")) -or (Test-Path -LiteralPath (Join-Path $localDir "wws.exe"))) {
+    if ((Test-Path -LiteralPath (Join-Path $localDir "wws.exe")) -or
+        (Test-Path -LiteralPath (Join-Path $localDir "wwsw.exe"))) {
+        $hasStandardInstall = $true
+    }
+    if ($hasElevatedInstall -or $hasStandardInstall) {
         $isUpdate = $true
     }
 }
+
+$showChooser = ($Mode -eq "Install") -and (-not $Standard)
+$script:UseStandardMode = if ($Standard) { $true } elseif ($hasElevatedInstall) { $false } else { $true }
 
 $windowTitle = if ($Mode -eq "Uninstall") {
     "Uninstall Windows Window Snapping"
@@ -331,12 +601,23 @@ else {
     "Ubuntu-style keyboard & mouse window snapping for Windows"
 }
 
+$chooserSubtitle = if ($isUpdate) {
+    "Choose how to update your installation"
+}
+else {
+    "Choose how you want to install"
+}
+
+$chooserHeight = 324
+$collapsedHeight = 204
+$expandedHeight = 368
+
 # Build clean DPI-scaled WinForms window.
 $form = New-Object System.Windows.Forms.Form
 $form.Text = $windowTitle
 $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
 $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
-$form.ClientSize = New-Object System.Drawing.Size(492, 204)
+$form.ClientSize = New-Object System.Drawing.Size(492, $(if ($showChooser) { $chooserHeight } else { $collapsedHeight }))
 $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
 $form.MaximizeBox = $false
 $form.MinimizeBox = $true
@@ -344,9 +625,6 @@ $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
 $form.BackColor = $bgColor
 $form.ForeColor = $fgColor
 $form.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
-
-$collapsedHeight = 204
-$expandedHeight = 368
 
 $lblTitle = New-Object System.Windows.Forms.Label
 $lblTitle.Text = "Windows Window Snapping"
@@ -357,13 +635,144 @@ $lblTitle.Location = New-Object System.Drawing.Point(24, 20)
 $form.Controls.Add($lblTitle)
 
 $lblSubtitle = New-Object System.Windows.Forms.Label
-$lblSubtitle.Text = $headerSubtitle
+$lblSubtitle.Text = if ($showChooser) { $chooserSubtitle } else { $headerSubtitle }
 $lblSubtitle.Font = New-Object System.Drawing.Font("Segoe UI", 9)
 $lblSubtitle.ForeColor = $mutedColor
 $lblSubtitle.AutoSize = $true
 $lblSubtitle.Location = New-Object System.Drawing.Point(25, 48)
 $form.Controls.Add($lblSubtitle)
 
+# --- Install-mode chooser view ---
+$pnlChoice = New-Object System.Windows.Forms.Panel
+$pnlChoice.Location = New-Object System.Drawing.Point(25, 78)
+$pnlChoice.Size = New-Object System.Drawing.Size(442, 232)
+$pnlChoice.BackColor = $bgColor
+$pnlChoice.Visible = $showChooser
+$form.Controls.Add($pnlChoice)
+
+$cardStandard = New-Object WwsOptionCard
+$cardStandard.Location = New-Object System.Drawing.Point(0, 2)
+$cardStandard.Size = New-Object System.Drawing.Size(442, 84)
+$cardStandard.TitleText = "Standard install"
+$cardStandard.BadgeText = if ($hasElevatedInstall) { "Requires uninstall" } elseif ($hasStandardInstall) { "Active · No Admin" } else { "Recommended · No Admin" }
+$cardStandard.DescriptionText = if ($hasElevatedInstall) { "An Admin install is active. Uninstall first if you want to switch back to Standard." } else { "Installs to your user folder with no UAC prompt. Snaps all regular apps." }
+$cardStandard.CardBg = $panelColor
+$cardStandard.CardHoverBg = $cardHoverColor
+$cardStandard.CardSelectedBg = $cardSelectedColor
+$cardStandard.CardBorder = $btnBorder
+$cardStandard.AccentColor = $accentColor
+$cardStandard.TitleColor = $fgColor
+$cardStandard.MutedColor = $mutedColor
+$cardStandard.BadgeBg = $badgeBg
+$cardStandard.BadgeFg = $badgeFg
+$cardStandard.IsLightTheme = $isLight
+$cardStandard.Enabled = (-not $hasElevatedInstall)
+$cardStandard.Selected = $script:UseStandardMode
+$pnlChoice.Controls.Add($cardStandard)
+
+$cardElevated = New-Object WwsOptionCard
+$cardElevated.Location = New-Object System.Drawing.Point(0, 96)
+$cardElevated.Size = New-Object System.Drawing.Size(442, 84)
+$cardElevated.TitleText = "Full install (Admin)"
+$cardElevated.BadgeText = if ($hasElevatedInstall) { "Active" } elseif ($hasStandardInstall) { "Upgrade · Admin apps" } else { "Snaps Admin apps" }
+$cardElevated.DescriptionText = "Installs to Program Files (one-time UAC prompt). Also snaps Task Manager & Admin terminals."
+$cardElevated.CardBg = $panelColor
+$cardElevated.CardHoverBg = $cardHoverColor
+$cardElevated.CardSelectedBg = $cardSelectedColor
+$cardElevated.CardBorder = $btnBorder
+$cardElevated.AccentColor = $accentColor
+$cardElevated.TitleColor = $fgColor
+$cardElevated.MutedColor = $mutedColor
+$cardElevated.BadgeBg = $badgeBg
+$cardElevated.BadgeFg = $badgeFg
+$cardElevated.IsLightTheme = $isLight
+$cardElevated.Selected = (-not $script:UseStandardMode)
+$pnlChoice.Controls.Add($cardElevated)
+
+$lblChoiceNote = New-Object System.Windows.Forms.Label
+$lblChoiceNote.Font = New-Object System.Drawing.Font("Segoe UI", 8.5)
+$lblChoiceNote.ForeColor = $mutedColor
+$lblChoiceNote.AutoSize = $false
+$lblChoiceNote.Size = New-Object System.Drawing.Size(244, 22)
+$lblChoiceNote.Location = New-Object System.Drawing.Point(0, 198)
+$lblChoiceNote.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$pnlChoice.Controls.Add($lblChoiceNote)
+
+$btnCancelChoice = New-Object System.Windows.Forms.Button
+$btnCancelChoice.Text = "Cancel"
+$btnCancelChoice.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnCancelChoice.FlatAppearance.BorderColor = $btnBorder
+$btnCancelChoice.FlatAppearance.BorderSize = 1
+$btnCancelChoice.BackColor = $btnBg
+$btnCancelChoice.ForeColor = $fgColor
+$btnCancelChoice.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+$btnCancelChoice.Size = New-Object System.Drawing.Size(84, 30)
+$btnCancelChoice.Location = New-Object System.Drawing.Point(254, 194)
+$btnCancelChoice.Cursor = [System.Windows.Forms.Cursors]::Hand
+$pnlChoice.Controls.Add($btnCancelChoice)
+
+$btnStartInstall = New-Object System.Windows.Forms.Button
+$btnStartInstall.Text = if ($isUpdate) { "Update" } else { "Install" }
+$btnStartInstall.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnStartInstall.FlatAppearance.BorderColor = $accentColor
+$btnStartInstall.FlatAppearance.BorderSize = 1
+$btnStartInstall.BackColor = $accentColor
+$btnStartInstall.ForeColor = [System.Drawing.Color]::White
+$btnStartInstall.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 9)
+$btnStartInstall.Size = New-Object System.Drawing.Size(96, 30)
+$btnStartInstall.Location = New-Object System.Drawing.Point(346, 194)
+$btnStartInstall.Cursor = [System.Windows.Forms.Cursors]::Hand
+$pnlChoice.Controls.Add($btnStartInstall)
+
+function Update-InstallModeSelection {
+    param([bool]$SelectStandard)
+    if ($SelectStandard -and $hasElevatedInstall) {
+        $SelectStandard = $false
+    }
+    $script:UseStandardMode = $SelectStandard
+    $cardStandard.Selected = $SelectStandard
+    $cardElevated.Selected = (-not $SelectStandard)
+    if ($SelectStandard) {
+        $lblChoiceNote.Text = "No UAC prompt. Upgrade to Full anytime."
+    }
+    else {
+        $lblChoiceNote.Text = "Prompts once for Windows Administrator."
+    }
+}
+
+Update-InstallModeSelection -SelectStandard $script:UseStandardMode
+
+$cardStandard.Add_Click({
+    if ($cardStandard.Enabled) {
+        Update-InstallModeSelection -SelectStandard $true
+    }
+})
+
+$cardElevated.Add_Click({
+    Update-InstallModeSelection -SelectStandard $false
+})
+
+$cardKeyHandler = {
+    param($s, $e)
+    if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Up -and $cardStandard.Enabled) {
+        Update-InstallModeSelection -SelectStandard $true
+        $cardStandard.Focus() | Out-Null
+        $e.Handled = $true
+    }
+    elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Down) {
+        Update-InstallModeSelection -SelectStandard $false
+        $cardElevated.Focus() | Out-Null
+        $e.Handled = $true
+    }
+}
+$cardStandard.Add_KeyDown($cardKeyHandler)
+$cardElevated.Add_KeyDown($cardKeyHandler)
+
+$btnCancelChoice.Add_Click({
+    $form.Close()
+})
+
+# --- Progress view ---
 $lblStatus = New-Object System.Windows.Forms.Label
 $lblStatus.Text = "Preparing..."
 $lblStatus.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
@@ -371,6 +780,7 @@ $lblStatus.ForeColor = $fgColor
 $lblStatus.AutoSize = $false
 $lblStatus.Size = New-Object System.Drawing.Size(392, 22)
 $lblStatus.Location = New-Object System.Drawing.Point(25, 86)
+$lblStatus.Visible = (-not $showChooser)
 $form.Controls.Add($lblStatus)
 
 $lblPercent = New-Object System.Windows.Forms.Label
@@ -380,6 +790,7 @@ $lblPercent.ForeColor = $mutedColor
 $lblPercent.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
 $lblPercent.Size = New-Object System.Drawing.Size(52, 22)
 $lblPercent.Location = New-Object System.Drawing.Point(416, 86)
+$lblPercent.Visible = (-not $showChooser)
 $form.Controls.Add($lblPercent)
 
 $progressBar = New-Object WwsProgressBar
@@ -388,6 +799,7 @@ $progressBar.Size = New-Object System.Drawing.Size(442, 8)
 $progressBar.TrackColor = $trackColor
 $progressBar.FillColor = $accentColor
 $progressBar.Indeterminate = $true
+$progressBar.Visible = (-not $showChooser)
 $form.Controls.Add($progressBar)
 
 $lblHint = New-Object System.Windows.Forms.Label
@@ -397,6 +809,7 @@ $lblHint.ForeColor = $mutedColor
 $lblHint.AutoSize = $false
 $lblHint.Size = New-Object System.Drawing.Size(442, 18)
 $lblHint.Location = New-Object System.Drawing.Point(25, 130)
+$lblHint.Visible = (-not $showChooser)
 $form.Controls.Add($lblHint)
 
 $btnDetails = New-Object System.Windows.Forms.Button
@@ -409,8 +822,23 @@ $btnDetails.ForeColor = $fgColor
 $btnDetails.Font = New-Object System.Drawing.Font("Segoe UI", 8.5)
 $btnDetails.Size = New-Object System.Drawing.Size(102, 28)
 $btnDetails.Location = New-Object System.Drawing.Point(25, 158)
+$btnDetails.Visible = (-not $showChooser)
 $btnDetails.Cursor = [System.Windows.Forms.Cursors]::Hand
 $form.Controls.Add($btnDetails)
+
+$btnBack = New-Object System.Windows.Forms.Button
+$btnBack.Text = "Back"
+$btnBack.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$btnBack.FlatAppearance.BorderColor = $btnBorder
+$btnBack.FlatAppearance.BorderSize = 1
+$btnBack.BackColor = $btnBg
+$btnBack.ForeColor = $fgColor
+$btnBack.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+$btnBack.Size = New-Object System.Drawing.Size(78, 30)
+$btnBack.Location = New-Object System.Drawing.Point(196, 157)
+$btnBack.Visible = $false
+$btnBack.Cursor = [System.Windows.Forms.Cursors]::Hand
+$form.Controls.Add($btnBack)
 
 $btnRetry = New-Object System.Windows.Forms.Button
 $btnRetry.Text = "Retry"
@@ -437,6 +865,7 @@ $btnClose.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 9)
 $btnClose.Size = New-Object System.Drawing.Size(92, 30)
 $btnClose.Location = New-Object System.Drawing.Point(375, 157)
 $btnClose.Enabled = $false
+$btnClose.Visible = (-not $showChooser)
 $btnClose.Cursor = [System.Windows.Forms.Cursors]::Hand
 $form.Controls.Add($btnClose)
 
@@ -457,6 +886,52 @@ $form.Controls.Add($txtLog)
 $script:DetailsExpanded = $false
 $script:IsRunning = $false
 $script:LastErrorMsg = ""
+
+function Show-ChooserView {
+    $script:DetailsExpanded = $false
+    $lblSubtitle.Text = $chooserSubtitle
+    $lblStatus.Visible = $false
+    $lblPercent.Visible = $false
+    $progressBar.Visible = $false
+    $lblHint.Visible = $false
+    $btnDetails.Visible = $false
+    $btnBack.Visible = $false
+    $btnRetry.Visible = $false
+    $btnClose.Visible = $false
+    $txtLog.Visible = $false
+    $pnlChoice.Visible = $true
+    $form.AcceptButton = $btnStartInstall
+    $form.CancelButton = $btnCancelChoice
+    $scaleY = $form.CurrentAutoScaleDimensions.Height / 96.0
+    $targetH = [int][Math]::Round($chooserHeight * $scaleY)
+    $form.ClientSize = New-Object System.Drawing.Size($form.ClientSize.Width, $targetH)
+}
+
+function Show-ProgressView {
+    $script:DetailsExpanded = $false
+    $pnlChoice.Visible = $false
+    $lblSubtitle.Text = $headerSubtitle
+    $lblStatus.Visible = $true
+    $lblPercent.Visible = $true
+    $progressBar.Visible = $true
+    $lblHint.Visible = $true
+    $btnDetails.Visible = $true
+    $btnDetails.Text = "Show details"
+    $btnBack.Visible = $false
+    $btnRetry.Visible = $false
+    $btnClose.Visible = $true
+    $txtLog.Visible = $false
+    $form.AcceptButton = $null
+    $form.CancelButton = $null
+    $scaleY = $form.CurrentAutoScaleDimensions.Height / 96.0
+    $targetH = [int][Math]::Round($collapsedHeight * $scaleY)
+    $form.ClientSize = New-Object System.Drawing.Size($form.ClientSize.Width, $targetH)
+}
+
+if ($showChooser) {
+    $form.AcceptButton = $btnStartInstall
+    $form.CancelButton = $btnCancelChoice
+}
 
 function Set-DetailsExpanded {
     param([bool]$Expanded)
@@ -521,6 +996,7 @@ function Set-UiComplete {
         $btnClose.FlatAppearance.BorderColor = $accentColor
         $btnClose.Enabled = $true
         $btnRetry.Visible = $false
+        $btnBack.Visible = $false
         $form.AcceptButton = $btnClose
     }
     else {
@@ -532,6 +1008,7 @@ function Set-UiComplete {
         $btnClose.FlatAppearance.BorderColor = $btnBorder
         $btnClose.Enabled = $true
         $btnRetry.Visible = $true
+        $btnBack.Visible = $showChooser
         $form.AcceptButton = $btnRetry
         if (-not $script:DetailsExpanded) {
             Set-DetailsExpanded -Expanded $true
@@ -541,6 +1018,19 @@ function Set-UiComplete {
 
 $btnDetails.Add_Click({
     Set-DetailsExpanded -Expanded (-not $script:DetailsExpanded)
+})
+
+$btnBack.Add_Click({
+    if (-not $script:IsRunning -and $showChooser) {
+        Show-ChooserView
+    }
+})
+
+$btnStartInstall.Add_Click({
+    if (-not $script:IsRunning) {
+        Show-ProgressView
+        Start-Workflow
+    }
 })
 
 $btnClose.Add_Click({
@@ -689,7 +1179,7 @@ function Poll-ProgressPipe {
 function Start-InstallElevationStep {
     param([string]$ResolvedBinary)
 
-    $useElevated = -not $Standard
+    $useElevated = -not $script:UseStandardMode
     $pipeName = Start-ProgressPipe
 
     $argList = @(
@@ -742,7 +1232,13 @@ function Start-InstallElevationStep {
                        ($ex.Message -match 'canceled by the user|cancelled by the user')
         if ($isCancelled) {
             Append-UiLog "Administrator approval was cancelled by the user."
-            Set-UiComplete -Success $false -StatusText "Administrator approval cancelled" -HintText "No changes were made. Click Retry to try again."
+            $cancelHint = if ($showChooser -and -not $hasElevatedInstall) {
+                "No changes were made. Click Retry, or Back to choose Standard install."
+            }
+            else {
+                "No changes were made. Click Retry to try again."
+            }
+            Set-UiComplete -Success $false -StatusText "Administrator approval cancelled" -HintText $cancelHint
         }
         else {
             Append-UiLog "Failed to launch installer: $($ex.Message)"
@@ -764,6 +1260,7 @@ function Start-Workflow {
     $btnClose.ForeColor = $mutedColor
     $btnClose.FlatAppearance.BorderColor = $btnBorder
     $btnRetry.Visible = $false
+    $btnBack.Visible = $false
     $txtLog.Clear()
 
     if ($Mode -eq "Install") {
@@ -1055,7 +1552,9 @@ $uiTimer.Add_Tick({
 $form.Add_Shown({
     [WwsUiNative]::ApplyDarkTitleBar($form.Handle, (-not $isLight))
     $uiTimer.Start()
-    Start-Workflow
+    if (-not $showChooser) {
+        Start-Workflow
+    }
 })
 
 $form.Add_FormClosed({
