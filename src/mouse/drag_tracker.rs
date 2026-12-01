@@ -40,10 +40,11 @@ use crate::core::mouse_zones::{
     exceeded_drag_threshold, hit_test_zone, restore_rect_under_cursor, ZoneConfig,
     ZoneDwellTracker, ZoneHit,
 };
-use crate::win32::dpi::{dpi_for_window, enumerate_monitors, primary_monitor, rect_from_win32};
+use crate::win32::dpi::{dpi_for_window, enumerate_monitors, primary_monitor};
 use crate::win32::window::{
-    is_foreground_elevated_inaccessible, is_maximized, is_resizable, is_snappable, is_valid_window,
-    raw_rect, set_window_visible_rect, visible_rect, TransitionGuard,
+    compensate_for_insets, frame_insets, is_foreground_elevated_inaccessible, is_maximized,
+    is_resizable, is_snappable, is_valid_window, normal_rect, raw_rect, set_window_visible_rect,
+    sync_maximized_normal_rect, visible_rect, TransitionGuard,
 };
 
 /// Poll interval (ms) while a drag is active so shared-edge dwell fires even
@@ -646,25 +647,13 @@ fn post_native_caption_move(hwnd: HWND, cursor: (i32, i32)) {
     }
 }
 
-/// Reads the normal (unmaximized) screen rectangle from `GetWindowPlacement`,
-/// converting from workspace coordinates to virtual-screen coordinates.
+/// Reads the normal (unmaximized) visible screen rectangle from
+/// `GetWindowPlacement`, falling back to a centered 70% rectangle if
+/// `WINDOWPLACEMENT` had degenerate bounds.
 fn fallback_normal_rect(hwnd: HWND, fallback_work_area: Rect) -> Rect {
-    let mut wp = WINDOWPLACEMENT {
-        length: size_of::<WINDOWPLACEMENT>() as u32,
-        ..Default::default()
-    };
-    if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
-        let ws = rect_from_win32(wp.rcNormalPosition);
-        if ws.width >= 120 && ws.height >= 120 {
-            let (ox, oy) = primary_monitor()
-                .map(|m| (m.work_area.x, m.work_area.y))
-                .unwrap_or((0, 0));
-            return Rect {
-                x: ws.x + ox,
-                y: ws.y + oy,
-                width: ws.width,
-                height: ws.height,
-            };
+    if let Some(norm) = normal_rect(hwnd) {
+        if norm.width >= 120 && norm.height >= 120 {
+            return norm;
         }
     }
     // Sensible 70% fallback if WINDOWPLACEMENT had degenerate bounds.
@@ -862,18 +851,21 @@ impl TrackerRuntime {
             }
         }
 
-        // If the drag began while maximized (e.g. under `--keep-win-arranging`),
-        // preserve the window's normal floating rect so dropping into a snap zone
-        // never records the maximized full-screen bounds as `untiled_rect`.
+        // If the drag began while maximized (e.g. under `--keep-win-arranging`
+        // or a custom-titlebar app handling its own unmaximize), repair
+        // `rcNormalPosition` to our saved floating rect before Windows restores
+        // it, and preserve that floating rect in case the user drops into a zone.
         if started_maximized && preserved_untiled.is_none() {
             let work_area = crate::win32::dpi::monitor_for_window(hwnd)
                 .map(|m| m.work_area)
                 .unwrap_or(vis);
-            preserved_untiled = Some(
-                self.untiled_store
-                    .take(hwnd)
-                    .unwrap_or_else(|| fallback_normal_rect(hwnd, work_area)),
-            );
+            let saved = if let Some(stored) = self.untiled_store.take(hwnd) {
+                let _ = sync_maximized_normal_rect(hwnd, stored, work_area);
+                stored
+            } else {
+                fallback_normal_rect(hwnd, work_area)
+            };
+            preserved_untiled = Some(saved);
             untiled_already = true;
         }
 
@@ -1347,10 +1339,27 @@ impl TrackerRuntime {
             return;
         }
 
-        // Only engage when the click actually hits the window's titlebar caption.
-        // Also check `raw_hwnd` for WinUI 3 / XAML Island child titlebars
-        // (e.g. Store Notepad, Windows 11 File Explorer) where the child input
-        // bridge sits over the top bar.
+        let Some(max_rect) = visible_rect(hwnd) else {
+            return;
+        };
+        let work_area = crate::win32::dpi::monitor_for_window(hwnd)
+            .map(|m| m.work_area)
+            .unwrap_or(max_rect);
+
+        // If this maximized window was previously snapped (e.g. Top half -> Maximize
+        // via Win+Up twice or clicking the native Maximize button), repair its
+        // `rcNormalPosition` BEFORE checking `is_caption`. That way, clicking
+        // Restore (`[]`), double-clicking the titlebar, OR dragging a custom
+        // Electron/Chromium titlebar all unmaximize to the saved floating rect
+        // instead of the stale snapped half.
+        if let Some(saved_floating) = self.untiled_store.get(hwnd) {
+            let _ = sync_maximized_normal_rect(hwnd, saved_floating, work_area);
+        }
+
+        // Only engage drag-from-maximize when the click actually hits the window's
+        // titlebar caption. Also check `raw_hwnd` for WinUI 3 / XAML Island child
+        // titlebars (e.g. Store Notepad, Windows 11 File Explorer) where the child
+        // input bridge sits over the top bar.
         let is_caption = nchittest_safe(hwnd, x, y) == Some(HTCAPTION as isize)
             || (raw_hwnd != hwnd && nchittest_safe(raw_hwnd, x, y) == Some(HTCAPTION as isize));
         if !is_caption {
@@ -1362,12 +1371,6 @@ impl TrackerRuntime {
             return;
         }
 
-        let Some(max_rect) = visible_rect(hwnd) else {
-            return;
-        };
-        let work_area = crate::win32::dpi::monitor_for_window(hwnd)
-            .map(|m| m.work_area)
-            .unwrap_or(max_rect);
         let dpi = dpi_for_window(hwnd);
 
         self.max_candidate = Some(MaxDragCandidate {
@@ -1449,7 +1452,10 @@ impl TrackerRuntime {
                 ..Default::default()
             };
             if unsafe { GetWindowPlacement(cand.hwnd, &mut wp) }.is_ok() {
-                wp.rcNormalPosition = screen_to_workspace_rect(restored);
+                let mut est_insets = frame_insets(cand.hwnd);
+                est_insets.top = 0;
+                let est_raw = compensate_for_insets(restored, est_insets);
+                wp.rcNormalPosition = screen_to_workspace_rect(est_raw);
                 wp.showCmd = SW_SHOWNORMAL.0 as u32;
                 let _ = unsafe { SetWindowPlacement(cand.hwnd, &wp) };
             }

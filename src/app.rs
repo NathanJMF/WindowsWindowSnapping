@@ -52,10 +52,10 @@ use crate::win32::{
     default_backup_path, enable_per_monitor_dpi_v2, enumerate_monitors, foreground_window,
     has_saved_backup, install_logon_task, is_elevated, is_foreground_elevated_inaccessible,
     is_logon_task_installed, is_maximized, is_resizable, is_snappable, is_valid_window,
-    monitor_index_for_window, normal_rect, place_window, place_window_with_monitors,
-    read_current_snap_settings, restore_all_window_corners, restore_saved_settings,
-    restore_window_corners, uninstall_logon_task, visible_rect, window_class_name,
-    ElevatedSnapPassthrough, KeyboardHook, SettingsGuard, SnapCommand, DEFAULT_FULL_DISABLE_SNAP,
+    monitor_index_for_window, normal_rect, place_window_with_restore, read_current_snap_settings,
+    restore_all_window_corners, restore_saved_settings, restore_window_corners,
+    uninstall_logon_task, visible_rect, window_class_name, ElevatedSnapPassthrough, KeyboardHook,
+    SettingsGuard, SnapCommand, DEFAULT_FULL_DISABLE_SNAP,
 };
 
 /// Named per-session mutex ensuring at most one `wws`/`wwsw` daemon runs per
@@ -183,6 +183,9 @@ struct WindowState {
     rect: Rect,
     /// Actual confirmed visible frame (may differ from `rect` when min-size clamped).
     frame: Rect,
+    /// Original pre-snap floating visible rect (preserved across multi-step snaps
+    /// so maximizing via `Win+Up` twice restores `rcNormalPosition` to this rect).
+    untiled_rect: Option<Rect>,
     /// Monotonic per-snap generation so stale async placement results never overwrite newer state.
     generation: u64,
 }
@@ -1085,16 +1088,21 @@ fn handle_keyboard_snap(
     }
 
     // Preserve pre-snap floating rect so dragging a keyboard-snapped window out
-    // restores its original floating dimensions (including when starting from a
-    // natively-maximized window whose rcNormalPosition would otherwise be overwritten).
-    if let Some(ctrl) = mouse_ctrl {
-        if !tracked {
-            if !maximized {
-                ctrl.record_tiled(hwnd, current_visible);
-            } else if let Some(floating) = normal_rect(hwnd) {
-                ctrl.record_tiled(hwnd, floating);
-            }
-        }
+    // OR maximizing via `Win+Up` twice (`Top` -> `Full`) restores its original
+    // floating dimensions instead of the intermediate snapped half.
+    let preserved_floating = if tracked {
+        prior_state
+            .and_then(|s| s.untiled_rect)
+            .or_else(|| mouse_ctrl.and_then(|c| c.untiled_rect(hwnd)))
+    } else if let Some(existing) = mouse_ctrl.and_then(|c| c.untiled_rect(hwnd)) {
+        Some(existing)
+    } else if !maximized {
+        Some(current_visible)
+    } else {
+        normal_rect(hwnd)
+    };
+    if let (Some(ctrl), Some(floating)) = (mouse_ctrl, preserved_floating) {
+        ctrl.record_tiled(hwnd, floating);
     }
 
     let from_rect = interrupted_outline.unwrap_or(current_visible);
@@ -1109,6 +1117,7 @@ fn handle_keyboard_snap(
                 monitor_id: target_mon.id,
                 rect: target_rect,
                 frame: target_rect,
+                untiled_rect: preserved_floating,
                 generation: gen,
             },
         );
@@ -1119,10 +1128,18 @@ fn handle_keyboard_snap(
     let work_area = target_mon.work_area;
     let app_for_apply = app_name.clone();
     let monitors_for_apply = monitors;
+    let restore_normal_rect = if maximize { preserved_floating } else { None };
 
     animator.animate_snap(hwnd, from_rect, target_rect, app_name, move |rect| {
         let hw = hwnd_from_raw(hwnd_raw);
-        match place_window_with_monitors(hw, rect, work_area, &monitors_for_apply, maximize) {
+        match place_window_with_restore(
+            hw,
+            rect,
+            work_area,
+            &monitors_for_apply,
+            maximize,
+            restore_normal_rect,
+        ) {
             Ok(placed) => {
                 if let Ok(mut map) = states_for_apply.lock() {
                     if let Some(entry) = map.get_mut(&hwnd_raw) {
@@ -1255,11 +1272,24 @@ fn handle_mouse_snap(
     let app_for_apply = app_name.clone();
     let work_area = req.monitor.work_area;
     let maximize = req.maximize;
+    let restore_normal_rect = if maximize {
+        Some(req.untiled_rect)
+    } else {
+        None
+    };
     let hwnd_raw = req.hwnd;
 
     animator.animate_snap(hw, from_rect, req.target_rect, app_name, move |rect| {
         let target_hw = hwnd_from_raw(hwnd_raw);
-        match place_window(target_hw, rect, work_area, maximize) {
+        let monitors = enumerate_monitors();
+        match place_window_with_restore(
+            target_hw,
+            rect,
+            work_area,
+            &monitors,
+            maximize,
+            restore_normal_rect,
+        ) {
             Ok(placed) => {
                 tracer_for_apply.trace(
                     "mouse-placed",

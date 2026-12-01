@@ -25,8 +25,8 @@ use crate::mouse::drag_tracker::{
     hwnd_from_raw, DragEvent, DragTracker, DragTrackerConfig, UntiledStore,
 };
 use crate::mouse::preview::{PreviewOverlay, PreviewStyle};
-use crate::win32::dpi::dpi_for_window;
-use crate::win32::window::{place_window, PlacementResult};
+use crate::win32::dpi::{dpi_for_window, enumerate_monitors};
+use crate::win32::window::{place_window_with_restore, PlacementResult};
 
 /// Combined configuration for [`MouseController`].
 #[derive(Debug, Clone)]
@@ -211,11 +211,14 @@ pub(crate) fn resolve_drag_end(
 /// Convenience helper performing direct Win32 placement for a [`MouseSnapRequest`]
 /// (usable standalone or as the placement commit callback inside `animator::reveal`).
 pub fn place_mouse_snap(request: &MouseSnapRequest) -> Result<PlacementResult, String> {
-    place_window(
+    let monitors = enumerate_monitors();
+    place_window_with_restore(
         request.as_hwnd(),
         request.target_rect,
         request.monitor.work_area,
+        &monitors,
         request.maximize,
+        request.maximize.then_some(request.untiled_rect),
     )
 }
 

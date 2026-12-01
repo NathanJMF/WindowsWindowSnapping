@@ -734,8 +734,9 @@ fn workspace_to_screen_rect(ws: RECT) -> Rect {
     }
 }
 
-/// Reads the window's saved floating (normal/restored) rectangle from
-/// `GetWindowPlacement` (`rcNormalPosition`), converted to screen coordinates.
+/// Reads the window's saved floating (normal/restored) visible rectangle from
+/// `GetWindowPlacement` (`rcNormalPosition`), converted to screen coordinates
+/// and adjusted for invisible Win11 frame borders.
 /// Useful for preserving a maximized window's pre-maximize floating dimensions
 /// before unmaximizing/snapping it.
 pub fn normal_rect(hwnd: HWND) -> Option<Rect> {
@@ -747,12 +748,119 @@ pub fn normal_rect(hwnd: HWND) -> Option<Rect> {
         ..Default::default()
     };
     unsafe { GetWindowPlacement(hwnd, &mut wp) }.ok()?;
-    let rect = workspace_to_screen_rect(wp.rcNormalPosition);
-    if rect.width > 0 && rect.height > 0 {
-        Some(rect)
-    } else {
-        None
+    let raw = workspace_to_screen_rect(wp.rcNormalPosition);
+    if raw.width <= 0 || raw.height <= 0 {
+        return None;
     }
+    let mut insets = frame_insets(hwnd);
+    if is_maximized(hwnd) {
+        insets.top = 0;
+    }
+    let vis_w = raw.width - insets.left - insets.right;
+    let vis_h = raw.height - insets.top - insets.bottom;
+    if vis_w > 0 && vis_h > 0 {
+        Some(Rect::new(raw.x + insets.left, raw.y + insets.top, vis_w, vis_h))
+    } else {
+        Some(raw)
+    }
+}
+
+/// Computes a safe visible floating rectangle inside `monitor_work_area` for
+/// `WINDOWPLACEMENT::rcNormalPosition` when a window is maximized.
+///
+/// - Preserves `floating_visible`'s size (clamped to `monitor_work_area`).
+/// - Keeps `floating_visible`'s position (clamped inside `monitor_work_area`)
+///   when its center already lies on that monitor.
+/// - Centers the preserved size inside `monitor_work_area` when maximizing on
+///   a different monitor so `SetWindowPlacement(..., SW_SHOWMAXIMIZED)` stays
+///   pinned to the destination monitor.
+pub fn resolve_maximized_normal_rect(floating_visible: Rect, monitor_work_area: Rect) -> Rect {
+    let max_w = monitor_work_area.width.max(1);
+    let max_h = monitor_work_area.height.max(1);
+    let w = floating_visible.width.clamp(1, max_w);
+    let h = floating_visible.height.clamp(1, max_h);
+
+    let cx = floating_visible.x + floating_visible.width / 2;
+    let cy = floating_visible.y + floating_visible.height / 2;
+    let on_monitor = cx >= monitor_work_area.left()
+        && cx < monitor_work_area.right()
+        && cy >= monitor_work_area.top()
+        && cy < monitor_work_area.bottom();
+
+    let (x, y) = if on_monitor {
+        let min_x = monitor_work_area.left();
+        let max_x = (monitor_work_area.right() - w).max(min_x);
+        let min_y = monitor_work_area.top();
+        let max_y = (monitor_work_area.bottom() - h).max(min_y);
+        (
+            floating_visible.x.clamp(min_x, max_x),
+            floating_visible.y.clamp(min_y, max_y),
+        )
+    } else {
+        (
+            monitor_work_area.x + (monitor_work_area.width - w) / 2,
+            monitor_work_area.y + (monitor_work_area.height - h) / 2,
+        )
+    };
+
+    Rect::new(x, y, w, h)
+}
+
+fn sync_maximized_normal_rect_with_insets(
+    hwnd: HWND,
+    floating_visible: Rect,
+    monitor_work_area: Rect,
+    insets: FrameInsets,
+) -> bool {
+    if !is_valid_window(hwnd) || !is_maximized(hwnd) {
+        return false;
+    }
+    if floating_visible.width <= 0 || floating_visible.height <= 0 {
+        return false;
+    }
+
+    let target_vis = resolve_maximized_normal_rect(floating_visible, monitor_work_area);
+    let target_raw = compensate_for_insets(target_vis, insets);
+    let target_ws = screen_to_workspace_rect(target_raw);
+
+    let mut wp = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_err() {
+        return false;
+    }
+
+    let cur = wp.rcNormalPosition;
+    if (cur.left - target_ws.left).abs() <= 2
+        && (cur.top - target_ws.top).abs() <= 2
+        && (cur.right - target_ws.right).abs() <= 2
+        && (cur.bottom - target_ws.bottom).abs() <= 2
+    {
+        return false;
+    }
+
+    let _guard = TransitionGuard::new(hwnd);
+    wp.rcNormalPosition = target_ws;
+    wp.showCmd = SW_SHOWMAXIMIZED.0 as u32;
+    unsafe { SetWindowPlacement(hwnd, &wp) }.is_ok()
+}
+
+/// Repairs a maximized window's `WINDOWPLACEMENT::rcNormalPosition` so native
+/// restore (`[]`, titlebar double-click, custom-titlebar drag-from-maximize,
+/// or app restart) returns to `floating_visible` instead of an intermediate
+/// snapped half/quarter (such as the Top half from pressing `Win+Up` twice).
+pub fn sync_maximized_normal_rect(
+    hwnd: HWND,
+    floating_visible: Rect,
+    monitor_work_area: Rect,
+) -> bool {
+    if !is_valid_window(hwnd) || !is_maximized(hwnd) {
+        return false;
+    }
+    let mut insets = frame_insets(hwnd);
+    insets.top = 0;
+    sync_maximized_normal_rect_with_insets(hwnd, floating_visible, monitor_work_area, insets)
 }
 
 /// Moves and resizes a restored (non-maximized) window so its visible DWM
@@ -793,11 +901,42 @@ pub fn place_window(
     maximize: bool,
 ) -> Result<PlacementResult, String> {
     let monitors = enumerate_monitors();
-    place_window_with_monitors(hwnd, target_visible, monitor_work_area, &monitors, maximize)
+    place_window_with_restore(
+        hwnd,
+        target_visible,
+        monitor_work_area,
+        &monitors,
+        maximize,
+        None,
+    )
 }
 
 /// Places `hwnd` cleanly at `target_visible` on the monitor whose work area is
 /// `monitor_work_area`, optionally maximizing it for `FULL`.
+pub fn place_window_with_monitors(
+    hwnd: HWND,
+    target_visible: Rect,
+    monitor_work_area: Rect,
+    monitors: &[MonitorRect],
+    maximize: bool,
+) -> Result<PlacementResult, String> {
+    place_window_with_restore(
+        hwnd,
+        target_visible,
+        monitor_work_area,
+        monitors,
+        maximize,
+        None,
+    )
+}
+
+/// Places `hwnd` cleanly at `target_visible` on the monitor whose work area is
+/// `monitor_work_area`, optionally maximizing it for `FULL`.
+///
+/// When `maximize` is `true` and `restore_normal_rect` is `Some(floating)`,
+/// restores `WINDOWPLACEMENT::rcNormalPosition` to `floating` so unmaximizing
+/// (via drag-down, Restore button, double-click, or app restart) returns to the
+/// window's pre-snap floating size instead of an intermediate snapped half/quarter.
 ///
 /// Handles:
 /// - Suppressing native DWM maximize/restore transitions via [`TransitionGuard`].
@@ -812,12 +951,13 @@ pub fn place_window(
 /// - Mixed-DPI monitor crossings via two-pass exact verification (`tolerance = 0`).
 /// - Minimum-size clamping via `core::geometry::grown_frame`.
 /// - Maximizing on the destination monitor when `maximize` is `true`.
-pub fn place_window_with_monitors(
+pub fn place_window_with_restore(
     hwnd: HWND,
     target_visible: Rect,
     monitor_work_area: Rect,
     monitors: &[MonitorRect],
     maximize: bool,
+    restore_normal_rect: Option<Rect>,
 ) -> Result<PlacementResult, String> {
     if !is_valid_window(hwnd) {
         return Err("window handle is invalid".to_string());
@@ -829,14 +969,31 @@ pub fn place_window_with_monitors(
     let was_minimized = is_minimized(hwnd);
 
     // Maximize path: preserve `rcNormalPosition` so unmaximizing later returns
-    // to the window's floating size rather than a work-area-sized non-maximized rect.
+    // to the window's true floating size rather than a snapped half/quarter or
+    // work-area-sized non-maximized rect.
     if maximize {
         restore_window_corners(hwnd);
+
+        let restored_insets = if was_maximized || was_minimized {
+            let mut i = frame_insets(hwnd);
+            i.top = 0;
+            i
+        } else {
+            frame_insets(hwnd)
+        };
 
         let on_target_monitor =
             monitor_for_window(hwnd).is_some_and(|m| m.work_area == monitor_work_area);
 
         if was_maximized && !was_minimized && on_target_monitor {
+            if let Some(floating) = restore_normal_rect {
+                let _ = sync_maximized_normal_rect_with_insets(
+                    hwnd,
+                    floating,
+                    monitor_work_area,
+                    restored_insets,
+                );
+            }
             let cur = visible_rect(hwnd).unwrap_or(monitor_work_area);
             return Ok(PlacementResult {
                 visible_rect: cur,
@@ -847,7 +1004,8 @@ pub fn place_window_with_monitors(
 
         if !on_target_monitor || was_maximized || was_minimized {
             // If maximized or minimized on another monitor, keep its normal floating size
-            // (clamped to the target monitor work area) while relocating onto the target monitor.
+            // (preferring `restore_normal_rect`, clamped to the target monitor work area)
+            // while relocating onto the target monitor.
             let mut wp = WINDOWPLACEMENT {
                 length: size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
@@ -855,16 +1013,21 @@ pub fn place_window_with_monitors(
             let current_raw = raw_rect(hwnd);
             if was_maximized || was_minimized {
                 if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
-                    let norm_w = (wp.rcNormalPosition.right - wp.rcNormalPosition.left).max(200);
-                    let norm_h = (wp.rcNormalPosition.bottom - wp.rcNormalPosition.top).max(150);
-                    let clamped_w = norm_w.min(monitor_work_area.width.max(1));
-                    let clamped_h = norm_h.min(monitor_work_area.height.max(1));
-                    let target_float = Rect::new(
-                        monitor_work_area.x + (monitor_work_area.width - clamped_w) / 2,
-                        monitor_work_area.y + (monitor_work_area.height - clamped_h) / 2,
-                        clamped_w,
-                        clamped_h,
-                    );
+                    let target_float = if let Some(floating) = restore_normal_rect {
+                        let vis = resolve_maximized_normal_rect(floating, monitor_work_area);
+                        compensate_for_insets(vis, restored_insets)
+                    } else {
+                        let norm_w = (wp.rcNormalPosition.right - wp.rcNormalPosition.left).max(200);
+                        let norm_h = (wp.rcNormalPosition.bottom - wp.rcNormalPosition.top).max(150);
+                        let clamped_w = norm_w.min(monitor_work_area.width.max(1));
+                        let clamped_h = norm_h.min(monitor_work_area.height.max(1));
+                        Rect::new(
+                            monitor_work_area.x + (monitor_work_area.width - clamped_w) / 2,
+                            monitor_work_area.y + (monitor_work_area.height - clamped_h) / 2,
+                            clamped_w,
+                            clamped_h,
+                        )
+                    };
                     wp.rcNormalPosition = screen_to_workspace_rect(target_float);
                     wp.showCmd = SW_SHOWNORMAL.0 as u32;
                     let _ = unsafe { SetWindowPlacement(hwnd, &wp) };
@@ -875,12 +1038,20 @@ pub fn place_window_with_monitors(
                     }
                 }
             } else if !on_target_monitor {
-                // Floating window on a different monitor: move it onto the target monitor
-                // preserving its floating size (clamped only if larger than the target work area).
-                let (cur_w, cur_h) = current_raw
+                // Non-maximized window on a different monitor: move it onto the target monitor
+                // preserving its floating size (preferring `restore_normal_rect` over a snapped
+                // half/quarter size, clamped only if larger than the target work area).
+                let preferred_raw = restore_normal_rect.map(|floating| {
+                    let vis = resolve_maximized_normal_rect(floating, monitor_work_area);
+                    compensate_for_insets(vis, restored_insets)
+                });
+                let (cur_w, cur_h) = preferred_raw
+                    .or(current_raw)
                     .map(|r| (r.width, r.height))
                     .unwrap_or((monitor_work_area.width / 2, monitor_work_area.height / 2));
-                let fits = cur_w <= monitor_work_area.width && cur_h <= monitor_work_area.height;
+                let fits = preferred_raw.is_none()
+                    && cur_w <= monitor_work_area.width
+                    && cur_h <= monitor_work_area.height;
                 let dest_w = cur_w.min(monitor_work_area.width.max(1));
                 let dest_h = cur_h.min(monitor_work_area.height.max(1));
                 let dest_x = monitor_work_area.x + (monitor_work_area.width - dest_w) / 2;
@@ -899,6 +1070,14 @@ pub fn place_window_with_monitors(
 
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+        }
+        if let Some(floating) = restore_normal_rect {
+            let _ = sync_maximized_normal_rect_with_insets(
+                hwnd,
+                floating,
+                monitor_work_area,
+                restored_insets,
+            );
         }
         let final_vis = visible_rect(hwnd).unwrap_or(monitor_work_area);
         return Ok(PlacementResult {
@@ -1241,5 +1420,35 @@ mod tests {
             .lock()
             .unwrap()
             .contains_key(&fake_raw));
+    }
+
+    #[test]
+    fn resolve_maximized_normal_rect_preserves_square_on_same_and_cross_monitor() {
+        let mon1 = Rect::new(0, 0, 1920, 1032);
+        let mon2 = Rect::new(1920, 0, 1920, 1032);
+        let square = Rect::new(400, 120, 900, 800);
+
+        // Same monitor: preserves exact position and square dimensions.
+        assert_eq!(resolve_maximized_normal_rect(square, mon1), square);
+
+        // Slightly off-edge on same monitor: keeps dimensions, clamps inside work area.
+        let near_edge = Rect::new(1300, 300, 900, 800);
+        assert_eq!(
+            resolve_maximized_normal_rect(near_edge, mon1),
+            Rect::new(1020, 232, 900, 800)
+        );
+
+        // Cross-monitor maximize: centers preserved 900x800 square on target monitor.
+        assert_eq!(
+            resolve_maximized_normal_rect(square, mon2),
+            Rect::new(1920 + (1920 - 900) / 2, (1032 - 800) / 2, 900, 800)
+        );
+
+        // Smaller target monitor: clamps dimensions cleanly.
+        let small = Rect::new(-1280, 0, 1280, 720);
+        assert_eq!(
+            resolve_maximized_normal_rect(square, small),
+            Rect::new(-1280 + (1280 - 900) / 2, 0, 900, 720)
+        );
     }
 }

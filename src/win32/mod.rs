@@ -29,8 +29,9 @@ pub use window::{
     compensate_for_insets, compute_insets, flush_border_adjusted_rect, foreground_window,
     frame_insets, is_cloaked, is_foreground_elevated_inaccessible, is_maximized, is_minimized,
     is_resizable, is_snappable, is_valid_window, is_window_responsive, normal_rect, place_window,
-    place_window_with_monitors, raw_rect, restore_all_window_corners, restore_window_corners,
-    set_snapped_corners, set_window_visible_rect, visible_frame_border_thickness, visible_rect,
-    window_class_name, window_title, FrameInsets, PlacementResult, TransitionGuard,
-    MAX_VISIBLE_BORDER_COMPENSATION_PX,
+    place_window_with_monitors, place_window_with_restore, raw_rect,
+    resolve_maximized_normal_rect, restore_all_window_corners, restore_window_corners,
+    set_snapped_corners, set_window_visible_rect, sync_maximized_normal_rect,
+    visible_frame_border_thickness, visible_rect, window_class_name, window_title, FrameInsets,
+    PlacementResult, TransitionGuard, MAX_VISIBLE_BORDER_COMPENSATION_PX,
 };
