@@ -85,9 +85,12 @@ pub fn revealed_window_layout(
     outline: Rect,
     anchor: Anchor,
 ) -> RevealedWindowLayout {
-    let translation_x =
-        align_on(frame.width as f64, outline.x as f64, outline.width as f64, anchor.x)
-            - frame.x as f64;
+    let translation_x = align_on(
+        frame.width as f64,
+        outline.x as f64,
+        outline.width as f64,
+        anchor.x,
+    ) - frame.x as f64;
     let translation_y = align_on(
         frame.height as f64,
         outline.y as f64,

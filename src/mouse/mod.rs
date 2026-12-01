@@ -16,6 +16,7 @@
 //!   per `RULES.md`.
 
 pub mod controller;
+mod drag_state;
 pub mod drag_tracker;
 pub mod preview;
 

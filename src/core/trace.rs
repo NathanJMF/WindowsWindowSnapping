@@ -108,6 +108,19 @@ impl Tracer {
         if !self.is_enabled() {
             return;
         }
+        self.write_trace_value(phase, fields);
+    }
+
+    /// Emit a `TRACE` event lazily, avoiding `serde_json::Value` allocation when disabled.
+    #[inline]
+    pub fn trace_with(&self, phase: &str, build: impl FnOnce() -> Value) {
+        if !self.is_enabled() {
+            return;
+        }
+        self.write_trace_value(phase, build());
+    }
+
+    fn write_trace_value(&self, phase: &str, fields: Value) {
         let payload = match fields {
             Value::Object(mut map) => {
                 map.insert("phase".to_string(), Value::String(phase.to_string()));
@@ -124,6 +137,7 @@ impl Tracer {
     }
 
     /// Emit a `FRAME` event for an animation beat.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn frame(&self, fields: Value) {
         if !self.is_enabled() {
             return;
@@ -131,27 +145,38 @@ impl Tracer {
         self.write_line("FRAME", &fields);
     }
 
+    /// Emit a `FRAME` event lazily, avoiding `serde_json::Value` allocation when disabled.
+    #[inline]
+    pub fn frame_with(&self, build: impl FnOnce() -> Value) {
+        if !self.is_enabled() {
+            return;
+        }
+        let fields = build();
+        self.write_line("FRAME", &fields);
+    }
+
     /// Flush buffered file output if any.
     pub fn flush(&self) {
-        if let Ok(mut guard) = self.sink.lock() {
-            if let Some(TraceSink::File(writer)) = guard.as_mut() {
-                let _ = writer.flush();
-            }
+        if !self.is_enabled() {
+            return;
+        }
+        let mut guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(TraceSink::File(writer)) = guard.as_mut() {
+            let _ = writer.flush();
         }
     }
 
     fn write_line(&self, kind: &str, payload: &Value) {
         let line = format_log_line(self.now_secs(), kind, payload);
-        if let Ok(mut guard) = self.sink.lock() {
-            match guard.as_mut() {
-                Some(TraceSink::Stderr) => {
-                    let _ = writeln!(io::stderr(), "{line}");
-                }
-                Some(TraceSink::File(writer)) => {
-                    let _ = writeln!(writer, "{line}");
-                }
-                None => {}
+        let mut guard = self.sink.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(TraceSink::Stderr) => {
+                let _ = writeln!(io::stderr(), "{line}");
             }
+            Some(TraceSink::File(writer)) => {
+                let _ = writeln!(writer, "{line}");
+            }
+            None => {}
         }
     }
 }

@@ -22,8 +22,8 @@ if (-not $Version) {
 if (-not $NoBuild) {
     Push-Location $repoRoot
     try {
-        & cargo build --release
-        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
+        & cargo build --release --locked
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release --locked failed" }
     }
     finally { Pop-Location }
 }

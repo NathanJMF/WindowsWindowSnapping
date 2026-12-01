@@ -25,10 +25,14 @@ jobs:
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        shell: pwsh
+        run: cargo fmt --check
 
       - name: Run test suite
         shell: pwsh
@@ -41,16 +45,23 @@ jobs:
       - name: Resolve release tag and version
         id: meta
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_REF_TYPE: ${{ github.ref_type }}
+          GH_REF_NAME: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
           $crateVer = (Select-String -LiteralPath Cargo.toml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          $tag = "${{ inputs.tag }}"
+          $tag = $env:INPUT_TAG
           if (-not $tag) {
-            if ("${{ github.ref_type }}" -eq "tag") {
-              $tag = "${{ github.ref_name }}"
+            if ($env:GH_REF_TYPE -eq "tag") {
+              $tag = $env:GH_REF_NAME
             } else {
               $tag = "v$crateVer"
             }
+          }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$') {
+            throw "Invalid release tag format: $tag"
           }
           $ver = $tag.TrimStart('v')
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -59,10 +70,13 @@ jobs:
 
       - name: Build and package standalone Windows zip
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          .\scripts\package-release.ps1 -Version "${{ steps.meta.outputs.version }}"
-          $zip = "dist/WindowsWindowSnapping-v${{ steps.meta.outputs.version }}-win64.zip"
+          $ver = $env:RELEASE_VERSION
+          .\scripts\package-release.ps1 -Version $ver
+          $zip = "dist/WindowsWindowSnapping-v$ver-win64.zip"
           if (-not (Test-Path -LiteralPath $zip)) {
             throw "Expected release archive not found: $zip"
           }
@@ -74,10 +88,13 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $zip = "dist/WindowsWindowSnapping-v${{ steps.meta.outputs.version }}-win64.zip"
+          $tag = $env:RELEASE_TAG
+          $ver = $env:RELEASE_VERSION
+          $zip = "dist/WindowsWindowSnapping-v$ver-win64.zip"
           $sums = "dist/SHA256SUMS.txt"
 
           gh release view $tag *> $null

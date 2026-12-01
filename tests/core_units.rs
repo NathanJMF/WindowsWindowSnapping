@@ -75,10 +75,7 @@ fn handover_quiet_and_fade_timing() {
 #[test]
 fn handover_later_draw_restarts_quiet_period() {
     let mut h = Handover::new(200.0, 0.0);
-    assert_eq!(
-        start_of(&mut h, Some(20.0), &[30.0]),
-        Some(30.0 + QUIET_MS)
-    );
+    assert_eq!(start_of(&mut h, Some(20.0), &[30.0]), Some(30.0 + QUIET_MS));
 }
 
 #[test]
@@ -174,14 +171,8 @@ fn layer_anchor_snapshot_and_revealed_window_math() {
     let half = Rect::new(0, 0, 500, 800);
     let full = Rect::new(0, 0, 1000, 800);
     assert_eq!(content_anchor(half, full), Anchor::new(0.0, 0.0));
-    assert_eq!(
-        content_anchor(Rect::new(500, 0, 500, 800), full).x,
-        1.0
-    );
-    assert_eq!(
-        content_anchor(half, Rect::new(1500, 0, 500, 800)).x,
-        0.0
-    );
+    assert_eq!(content_anchor(Rect::new(500, 0, 500, 800), full).x, 1.0);
+    assert_eq!(content_anchor(half, Rect::new(1500, 0, 500, 800)).x, 0.0);
 
     let outline = Rect::new(100, 0, 700, 800);
     let crop = snapshot_layout(outline, Size::new(1000, 800), Anchor::new(0.0, 0.0), true);
@@ -462,40 +453,91 @@ fn mouse_zones_top_edge_position_splits_corners_top_half_and_center_third_full()
     // - [640..1280)  -> Full (middle third)
     // - [1280..1800) -> Top (top half)
     // - [1800..1920) -> TopRight
-    assert_eq!(hit_test_zone(&monitors, 119, 4, &cfg).unwrap().zone, SnapZone::TopLeft);
+    assert_eq!(
+        hit_test_zone(&monitors, 119, 4, &cfg).unwrap().zone,
+        SnapZone::TopLeft
+    );
     let left_top = hit_test_zone(&monitors, 120, 4, &cfg).unwrap();
     assert_eq!(left_top.zone, SnapZone::Top);
     assert_eq!(left_top.target_rect, Rect::new(0, 0, 1920, 516));
-    assert_eq!(left_top.zone.to_layout(), Layout::new(None, Some(Vertical::Up)));
-    assert_eq!(hit_test_zone(&monitors, 639, 4, &cfg).unwrap().zone, SnapZone::Top);
+    assert_eq!(
+        left_top.zone.to_layout(),
+        Layout::new(None, Some(Vertical::Up))
+    );
+    assert_eq!(
+        hit_test_zone(&monitors, 639, 4, &cfg).unwrap().zone,
+        SnapZone::Top
+    );
 
     let full_start = hit_test_zone(&monitors, 640, 4, &cfg).unwrap();
     assert_eq!(full_start.zone, SnapZone::Full);
     assert_eq!(full_start.target_rect, Rect::new(0, 0, 1920, 1032));
-    assert_eq!(hit_test_zone(&monitors, 960, 4, &cfg).unwrap().zone, SnapZone::Full);
-    assert_eq!(hit_test_zone(&monitors, 1279, 4, &cfg).unwrap().zone, SnapZone::Full);
+    assert_eq!(
+        hit_test_zone(&monitors, 960, 4, &cfg).unwrap().zone,
+        SnapZone::Full
+    );
+    assert_eq!(
+        hit_test_zone(&monitors, 1279, 4, &cfg).unwrap().zone,
+        SnapZone::Full
+    );
 
     let right_top = hit_test_zone(&monitors, 1280, 4, &cfg).unwrap();
     assert_eq!(right_top.zone, SnapZone::Top);
     assert_eq!(right_top.target_rect, Rect::new(0, 0, 1920, 516));
-    assert_eq!(hit_test_zone(&monitors, 1799, 4, &cfg).unwrap().zone, SnapZone::Top);
-    assert_eq!(hit_test_zone(&monitors, 1800, 4, &cfg).unwrap().zone, SnapZone::TopRight);
+    assert_eq!(
+        hit_test_zone(&monitors, 1799, 4, &cfg).unwrap().zone,
+        SnapZone::Top
+    );
+    assert_eq!(
+        hit_test_zone(&monitors, 1800, 4, &cfg).unwrap().zone,
+        SnapZone::TopRight
+    );
 
     // Negative-coordinate left monitor [-1920..0):
-    assert_eq!(hit_test_zone(&monitors, -1801, 4, &cfg).unwrap().zone, SnapZone::TopLeft);
-    assert_eq!(hit_test_zone(&monitors, -1800, 4, &cfg).unwrap().zone, SnapZone::Top);
-    assert_eq!(hit_test_zone(&monitors, -1281, 4, &cfg).unwrap().zone, SnapZone::Top);
-    assert_eq!(hit_test_zone(&monitors, -1280, 4, &cfg).unwrap().zone, SnapZone::Full);
-    assert_eq!(hit_test_zone(&monitors, -641, 4, &cfg).unwrap().zone, SnapZone::Full);
-    assert_eq!(hit_test_zone(&monitors, -640, 4, &cfg).unwrap().zone, SnapZone::Top);
-    assert_eq!(hit_test_zone(&monitors, -121, 4, &cfg).unwrap().zone, SnapZone::Top);
-    assert_eq!(hit_test_zone(&monitors, -120, 4, &cfg).unwrap().zone, SnapZone::TopRight);
+    assert_eq!(
+        hit_test_zone(&monitors, -1801, 4, &cfg).unwrap().zone,
+        SnapZone::TopLeft
+    );
+    assert_eq!(
+        hit_test_zone(&monitors, -1800, 4, &cfg).unwrap().zone,
+        SnapZone::Top
+    );
+    assert_eq!(
+        hit_test_zone(&monitors, -1281, 4, &cfg).unwrap().zone,
+        SnapZone::Top
+    );
+    assert_eq!(
+        hit_test_zone(&monitors, -1280, 4, &cfg).unwrap().zone,
+        SnapZone::Full
+    );
+    assert_eq!(
+        hit_test_zone(&monitors, -641, 4, &cfg).unwrap().zone,
+        SnapZone::Full
+    );
+    assert_eq!(
+        hit_test_zone(&monitors, -640, 4, &cfg).unwrap().zone,
+        SnapZone::Top
+    );
+    assert_eq!(
+        hit_test_zone(&monitors, -121, 4, &cfg).unwrap().zone,
+        SnapZone::Top
+    );
+    assert_eq!(
+        hit_test_zone(&monitors, -120, 4, &cfg).unwrap().zone,
+        SnapZone::TopRight
+    );
 
     // No timer conversion: hovering in middle third stays Full indefinitely.
     let mut dwell = ZoneDwellTracker::new();
     let hit_full = hit_test_zone(&monitors, 960, 4, &cfg);
-    assert_eq!(dwell.update(hit_full, 0, &cfg).unwrap().zone, SnapZone::Full);
-    assert_eq!(dwell.update(hit_full, 5000, &cfg).unwrap().zone, SnapZone::Full);
+    assert_eq!(
+        dwell.update(hit_full, 0, &cfg).unwrap().zone,
+        SnapZone::Full
+    );
+    assert_eq!(
+        dwell.update(hit_full, 5000, &cfg).unwrap().zone,
+        SnapZone::Full
+    );
 }
 
 #[test]
@@ -512,8 +554,7 @@ fn mouse_drag_out_threshold_and_proportional_restore() {
     assert_eq!(restored, Rect::new(560, 44, 800, 600));
 
     // Grabbed near right edge (90% across) -> cursor stays at 90% of restored width
-    let restored_right =
-        restore_rect_under_cursor((1728, 80), current, untiled, Some((1728, 20)));
+    let restored_right = restore_rect_under_cursor((1728, 80), current, untiled, Some((1728, 20)));
     assert_eq!(restored_right, Rect::new(1728 - 720, 60, 800, 600));
 }
 
@@ -521,7 +562,11 @@ fn mouse_drag_out_threshold_and_proportional_restore() {
 
 #[test]
 fn trace_line_format_and_disabled_noop() {
-    let line = format_log_line(12.345678, "TRACE", &json!({"phase": "animate", "app": "notepad"}));
+    let line = format_log_line(
+        12.345678,
+        "TRACE",
+        &json!({"phase": "animate", "app": "notepad"}),
+    );
     assert!(line.starts_with("12.345678 wws: TRACE "));
     assert!(line.contains("\"phase\":\"animate\""));
     assert!(line.contains("\"app\":\"notepad\""));

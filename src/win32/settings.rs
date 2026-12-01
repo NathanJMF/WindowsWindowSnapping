@@ -4,48 +4,50 @@
 //! Original values are persisted to
 //! `%LOCALAPPDATA%\WindowsWindowSnapping\saved-settings.json` BEFORE any OS
 //! setting is modified. On restart after a crash, existing saved originals are
-//! never overwritten. On restore, only keys that still match what we wrote are
-//! restored (user modifications made in the meantime are preserved).
+//! never overwritten. On restore, only keys that still match what we wrote (or
+//! whose persisted registry backing still holds `"0"` after an interrupted
+//! volatile passthrough session) are restored; user modifications made in the
+//! meantime are preserved.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    BOOL, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, LPARAM, WPARAM,
+    BOOL, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, LPARAM, WPARAM,
+};
+use windows::Win32::Storage::FileSystem::{
+    GetFileAttributesW, MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
-    REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    REG_SZ, REG_VALUE_TYPE,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, GetMessageW, PeekMessageW, PostThreadMessageW,
-    SendMessageTimeoutW, SystemParametersInfoW, TranslateMessage, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MOVESIZESTART, HWND_BROADCAST, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG,
-    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETDOCKMOVING, SPI_GETSNAPSIZING,
-    SPI_GETWINARRANGING, SPI_SETDOCKMOVING, SPI_SETSNAPSIZING, SPI_SETWINARRANGING,
-    SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_QUIT, WM_SETTINGCHANGE,
+    SendMessageTimeoutW, SystemParametersInfoW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SPIF_SENDCHANGE,
+    SPIF_UPDATEINIFILE, SPI_GETDOCKMOVING, SPI_GETSNAPSIZING, SPI_GETWINARRANGING,
+    SPI_SETDOCKMOVING, SPI_SETSNAPSIZING, SPI_SETWINARRANGING, SYSTEM_PARAMETERS_INFO_ACTION,
+    WM_SETTINGCHANGE,
 };
 
-use crate::core::trace::Tracer;
-use crate::win32::elevation::is_elevated;
-use crate::win32::window::is_foreground_elevated_inaccessible;
+pub use crate::win32::passthrough::{ElevatedSnapPassthrough, PassthroughFlags};
+use crate::win32::to_wide_null;
 
 const EXPLORER_ADVANCED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 const CONTROL_PANEL_DESKTOP_KEY: &str = r"Control Panel\Desktop";
 const WINDOW_ARRANGEMENT_VALUE: &str = "WindowArrangementActive";
+const DOCK_MOVING_VALUE: &str = "DockMoving";
+const SNAP_SIZING_VALUE: &str = "SnapSizing";
+
+static SAVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Default mode for [`SettingsGuard::apply`]: disable `SPI_SETWINARRANGING`
 /// alongside `SPI_SETDOCKMOVING`, `SPI_SETSNAPSIZING`, and Explorer Advanced
@@ -116,8 +118,11 @@ impl SavedSettings {
 /// unit-tested without mutating host Windows settings.
 pub(crate) trait SettingsBackend {
     fn get_spi_bool(&self, action: SYSTEM_PARAMETERS_INFO_ACTION) -> Result<bool, String>;
-    fn set_spi_bool(&self, action: SYSTEM_PARAMETERS_INFO_ACTION, value: bool)
-        -> Result<(), String>;
+    fn set_spi_bool(
+        &self,
+        action: SYSTEM_PARAMETERS_INFO_ACTION,
+        value: bool,
+    ) -> Result<(), String>;
     fn get_hkcu_dword(&self, subkey: &str, name: &str) -> Result<Option<u32>, String>;
     fn set_hkcu_dword(&self, subkey: &str, name: &str, value: u32) -> Result<(), String>;
     fn delete_hkcu_value(&self, subkey: &str, name: &str) -> Result<(), String>;
@@ -142,6 +147,7 @@ impl Win32SettingsBackend {
 impl SettingsBackend for Win32SettingsBackend {
     fn get_spi_bool(&self, action: SYSTEM_PARAMETERS_INFO_ACTION) -> Result<bool, String> {
         let mut val = BOOL(0);
+        // SAFETY: `val` is a valid stack `BOOL` out-parameter for boolean `SPI_GET*` queries.
         unsafe {
             SystemParametersInfoW(
                 action,
@@ -167,21 +173,27 @@ impl SettingsBackend for Win32SettingsBackend {
         } else {
             SPIF_UPDATEINIFILE
         };
+        // SAFETY: Documented boolean `SPI_SET*` call with `uiParam = 0 | 1` and no pointer argument.
         unsafe {
-            SystemParametersInfoW(action, u32::from(value), None, flags)
-                .map_err(|e| format!("SystemParametersInfoW(set {:?}={value}) failed: {e}", action.0))
+            SystemParametersInfoW(action, u32::from(value), None, flags).map_err(|e| {
+                format!(
+                    "SystemParametersInfoW(set {:?}={value}) failed: {e}",
+                    action.0
+                )
+            })
         }
     }
 
     fn get_hkcu_dword(&self, subkey: &str, name: &str) -> Result<Option<u32>, String> {
-        let key = match open_hkcu_key(subkey, KEY_QUERY_VALUE)? {
-            Some(k) => k,
-            None => return Ok(None),
+        let Some(key) = open_hkcu_key(subkey, KEY_QUERY_VALUE)? else {
+            return Ok(None);
         };
-        let wide_name = to_wide(name);
+        let wide_name = to_wide_null(name);
         let mut value: u32 = 0;
         let mut size = std::mem::size_of::<u32>() as u32;
         let mut reg_type = REG_VALUE_TYPE(0);
+        // SAFETY: `key.0` is a live opened HKEY, `wide_name` is NUL-terminated UTF-16,
+        // and `value` has size `size_of::<u32>()`.
         let status = unsafe {
             RegQueryValueExW(
                 key.0,
@@ -212,8 +224,10 @@ impl SettingsBackend for Win32SettingsBackend {
 
     fn set_hkcu_dword(&self, subkey: &str, name: &str, value: u32) -> Result<(), String> {
         let key = create_hkcu_key(subkey, KEY_SET_VALUE)?;
-        let wide_name = to_wide(name);
+        let wide_name = to_wide_null(name);
         let bytes = value.to_le_bytes();
+        // SAFETY: `key.0` is an open writable HKEY, `wide_name` is NUL-terminated UTF-16,
+        // and `bytes` is a 4-byte little-endian `REG_DWORD` payload.
         let status = unsafe {
             RegSetValueExW(
                 key.0,
@@ -233,11 +247,11 @@ impl SettingsBackend for Win32SettingsBackend {
     }
 
     fn delete_hkcu_value(&self, subkey: &str, name: &str) -> Result<(), String> {
-        let key = match open_hkcu_key(subkey, KEY_SET_VALUE)? {
-            Some(k) => k,
-            None => return Ok(()),
+        let Some(key) = open_hkcu_key(subkey, KEY_SET_VALUE)? else {
+            return Ok(());
         };
-        let wide_name = to_wide(name);
+        let wide_name = to_wide_null(name);
+        // SAFETY: `key.0` is open with `KEY_SET_VALUE` and `wide_name` is NUL-terminated.
         let status = unsafe { RegDeleteValueW(key.0, PCWSTR(wide_name.as_ptr())) };
         if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
             Ok(())
@@ -250,13 +264,13 @@ impl SettingsBackend for Win32SettingsBackend {
     }
 
     fn get_hkcu_sz(&self, subkey: &str, name: &str) -> Result<Option<String>, String> {
-        let key = match open_hkcu_key(subkey, KEY_QUERY_VALUE)? {
-            Some(k) => k,
-            None => return Ok(None),
+        let Some(key) = open_hkcu_key(subkey, KEY_QUERY_VALUE)? else {
+            return Ok(None);
         };
-        let wide_name = to_wide(name);
+        let wide_name = to_wide_null(name);
         let mut size: u32 = 0;
         let mut reg_type = REG_VALUE_TYPE(0);
+        // SAFETY: Querying required byte size with `lpData = None` on a live HKEY.
         let status = unsafe {
             RegQueryValueExW(
                 key.0,
@@ -285,40 +299,63 @@ impl SettingsBackend for Win32SettingsBackend {
         if size == 0 {
             return Ok(Some(String::new()));
         }
-        let mut buf: Vec<u16> = vec![0u16; (size as usize).div_ceil(2)];
-        let mut byte_len = (buf.len() * 2) as u32;
-        let status = unsafe {
-            RegQueryValueExW(
-                key.0,
-                PCWSTR(wide_name.as_ptr()),
-                None,
-                Some(&mut reg_type),
-                Some(buf.as_mut_ptr().cast::<u8>()),
-                Some(&mut byte_len),
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Err(format!(
-                "RegQueryValueExW(read {subkey}\\{name}) failed with code {}",
-                status.0
-            ));
+
+        // Retry on `ERROR_MORE_DATA` in case another process enlarged the value
+        // between the size query and the read.
+        for _ in 0..4 {
+            let mut buf: Vec<u16> = vec![0u16; (size as usize).div_ceil(2)];
+            let mut byte_len = (buf.len() * 2) as u32;
+            // SAFETY: `buf` provides `byte_len` writable bytes for `RegQueryValueExW`.
+            let status = unsafe {
+                RegQueryValueExW(
+                    key.0,
+                    PCWSTR(wide_name.as_ptr()),
+                    None,
+                    Some(&mut reg_type),
+                    Some(buf.as_mut_ptr().cast::<u8>()),
+                    Some(&mut byte_len),
+                )
+            };
+            if status == ERROR_MORE_DATA {
+                size = byte_len.max(size.saturating_mul(2));
+                continue;
+            }
+            if status != ERROR_SUCCESS {
+                return Err(format!(
+                    "RegQueryValueExW(read {subkey}\\{name}) failed with code {}",
+                    status.0
+                ));
+            }
+            if reg_type != REG_SZ {
+                return Err(format!(
+                    "RegQueryValueExW(read {subkey}\\{name}) unexpected type {}",
+                    reg_type.0
+                ));
+            }
+            let u16_len = (byte_len as usize) / 2;
+            let slice = &buf[..u16_len.min(buf.len())];
+            let trimmed = match slice.iter().position(|&c| c == 0) {
+                Some(pos) => &slice[..pos],
+                None => slice,
+            };
+            return Ok(Some(String::from_utf16_lossy(trimmed)));
         }
-        let u16_len = (byte_len as usize) / 2;
-        let slice = &buf[..u16_len.min(buf.len())];
-        let trimmed = match slice.iter().position(|&c| c == 0) {
-            Some(pos) => &slice[..pos],
-            None => slice,
-        };
-        Ok(Some(String::from_utf16_lossy(trimmed)))
+        Err(format!(
+            "RegQueryValueExW(read {subkey}\\{name}) exceeded ERROR_MORE_DATA retries"
+        ))
     }
 
     fn set_hkcu_sz(&self, subkey: &str, name: &str, value: &str) -> Result<(), String> {
         let key = create_hkcu_key(subkey, KEY_SET_VALUE)?;
-        let wide_name = to_wide(name);
-        let wide_val = to_wide(value);
+        let wide_name = to_wide_null(name);
+        let wide_val = to_wide_null(value);
+        // SAFETY: `wide_val` is a valid slice of `u16` initialized values whose raw
+        // byte representation has length `wide_val.len() * 2`.
         let byte_slice = unsafe {
             std::slice::from_raw_parts(wide_val.as_ptr().cast::<u8>(), wide_val.len() * 2)
         };
+        // SAFETY: `key.0` is open with `KEY_SET_VALUE`, `wide_name` is NUL-terminated,
+        // and `byte_slice` holds NUL-terminated UTF-16 `REG_SZ` bytes.
         let status = unsafe {
             RegSetValueExW(
                 key.0,
@@ -342,7 +379,9 @@ impl SettingsBackend for Win32SettingsBackend {
             return;
         }
         for area_name in ["WindowArrangement", "TraySettings"] {
-            let area = to_wide(area_name);
+            let area = to_wide_null(area_name);
+            // SAFETY: `area` is NUL-terminated UTF-16 and stays live for the
+            // synchronous `SendMessageTimeoutW` broadcast.
             unsafe {
                 let _ = SendMessageTimeoutW(
                     HWND_BROADCAST,
@@ -363,6 +402,8 @@ struct OwnedRegKey(HKEY);
 impl Drop for OwnedRegKey {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: `self.0` was opened/created via `RegOpenKeyExW`/`RegCreateKeyExW`
+            // and is exclusively owned by this guard.
             unsafe {
                 let _ = RegCloseKey(self.0);
             }
@@ -370,16 +411,13 @@ impl Drop for OwnedRegKey {
     }
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn open_hkcu_key(
     subkey: &str,
     access: windows::Win32::System::Registry::REG_SAM_FLAGS,
 ) -> Result<Option<OwnedRegKey>, String> {
-    let wide = to_wide(subkey);
+    let wide = to_wide_null(subkey);
     let mut hkey = HKEY::default();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `hkey` receives the opened handle.
     let status = unsafe {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
@@ -405,8 +443,9 @@ fn create_hkcu_key(
     subkey: &str,
     access: windows::Win32::System::Registry::REG_SAM_FLAGS,
 ) -> Result<OwnedRegKey, String> {
-    let wide = to_wide(subkey);
+    let wide = to_wide_null(subkey);
     let mut hkey = HKEY::default();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `hkey` receives the created/opened handle.
     let status = unsafe {
         RegCreateKeyExW(
             HKEY_CURRENT_USER,
@@ -467,54 +506,152 @@ pub fn read_current_snap_settings() -> SnapSettingsSnapshot {
     }
 }
 
-fn load_saved(path: &Path) -> Result<Option<SavedSettings>, String> {
-    if !path.exists() {
-        return Ok(None);
+enum BackupLoad {
+    Missing,
+    Loaded(SavedSettings),
+    Corrupt(String),
+}
+
+fn load_saved(path: &Path) -> Result<BackupLoad, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BackupLoad::Missing),
+        Err(e) => return Err(format!("failed to read backup {}: {e}", path.display())),
+    };
+    match serde_json::from_str::<SavedSettings>(&raw) {
+        Ok(parsed) => Ok(BackupLoad::Loaded(parsed)),
+        Err(e) => Ok(BackupLoad::Corrupt(format!(
+            "failed to parse backup {}: {e}",
+            path.display()
+        ))),
     }
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read backup {}: {e}", path.display()))?;
-    let parsed: SavedSettings = serde_json::from_str(&raw)
-        .map_err(|e| format!("failed to parse backup {}: {e}", path.display()))?;
-    Ok(Some(parsed))
+}
+
+fn is_reparse_point(path: &Path) -> Result<bool, String> {
+    let wide = to_wide_null(&path.to_string_lossy());
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path string.
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return Ok(false);
+    }
+    Ok((attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0)
+}
+
+fn quarantine_corrupt_backup(path: &Path) -> Result<(), String> {
+    let corrupt_path = path.with_extension("json.corrupt");
+    if is_reparse_point(&corrupt_path)? {
+        return Err(format!(
+            "refusing to overwrite reparse point {}",
+            corrupt_path.display()
+        ));
+    }
+    replace_file_atomic(path, &corrupt_path)
+}
+
+fn replace_file_atomic(tmp_path: &Path, dst_path: &Path) -> Result<(), String> {
+    let wide_src = to_wide_null(&tmp_path.to_string_lossy());
+    let wide_dst = to_wide_null(&dst_path.to_string_lossy());
+    // SAFETY: Both path buffers are NUL-terminated UTF-16 strings; `MoveFileExW`
+    // atomically replaces `dst_path` on the same volume with write-through flush.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(wide_src.as_ptr()),
+            PCWSTR(wide_dst.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|e| {
+        format!(
+            "MoveFileExW({} -> {}) failed: {e}",
+            tmp_path.display(),
+            dst_path.display()
+        )
+    })
 }
 
 fn save_atomic(path: &Path, saved: &SavedSettings) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create dir {}: {e}", parent.display()))?;
+        if is_reparse_point(parent)? {
+            return Err(format!(
+                "refusing to write settings backup inside reparse-point directory {}",
+                parent.display()
+            ));
+        }
     }
+    if is_reparse_point(path)? {
+        return Err(format!(
+            "refusing to replace reparse-point backup file {}",
+            path.display()
+        ));
+    }
+
     let json = serde_json::to_string_pretty(saved)
         .map_err(|e| format!("failed to serialize saved settings: {e}"))?;
-    let tmp_path = path.with_extension("json.tmp");
-    fs::write(&tmp_path, &json)
-        .map_err(|e| format!("failed to write temp backup {}: {e}", tmp_path.display()))?;
-    if let Err(rename_err) = fs::rename(&tmp_path, path) {
-        // Fallback if rename fails on an unusual filesystem
-        fs::write(path, &json).map_err(|e| {
-            format!(
-                "failed to replace backup {} (rename: {rename_err}; write: {e})",
-                path.display()
-            )
-        })?;
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "saved-settings.json".to_string());
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+
+    // Create the temp file exclusively (`create_new(true)`) with a unique name
+    // so a pre-existing link/junction in a user-writable directory can never
+    // redirect an elevated write into truncating an unintended file.
+    let mut created = None;
+    for attempt in 0..16u32 {
+        let seq = SAVE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate =
+            path.with_file_name(format!("{file_name}.{pid}.{nanos:x}.{seq}.{attempt}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temp backup {}: {e}",
+                    candidate.display()
+                ))
+            }
+        }
+    }
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        format!(
+            "failed to create unique temp backup beside {}",
+            path.display()
+        )
+    })?;
+
+    let write_res = (|| -> Result<(), String> {
+        file.write_all(json.as_bytes())
+            .map_err(|e| format!("failed to write temp backup {}: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("failed to fsync temp backup {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = replace_file_atomic(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
     Ok(())
-}
-
-/// Which native Windows SPI snap flags were originally enabled by the user and
-/// can be temporarily restored in-memory while an elevated window has focus on
-/// a non-elevated (`-Standard`) `wws` instance.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PassthroughFlags {
-    pub win_arranging: bool,
-    pub dock_moving: bool,
-    pub snap_sizing: bool,
-}
-
-impl PassthroughFlags {
-    pub fn any(self) -> bool {
-        self.win_arranging || self.dock_moving || self.snap_sizing
-    }
 }
 
 pub(crate) fn apply_with_backend(
@@ -523,8 +660,20 @@ pub(crate) fn apply_with_backend(
     full_disable_snap: bool,
 ) -> Result<PassthroughFlags, String> {
     // 1. Load existing backup if present (e.g. restart after crash) and NEVER
-    //    overwrite any already-recorded original values.
-    let mut saved = load_saved(path)?.unwrap_or_default();
+    //    overwrite any already-recorded original values. Transient I/O errors
+    //    fail startup instead of discarding the recovery baseline; only a
+    //    genuinely unparseable JSON backup is quarantined (and verified moved).
+    let mut saved = match load_saved(path)? {
+        BackupLoad::Missing => SavedSettings::default(),
+        BackupLoad::Loaded(existing) => existing,
+        BackupLoad::Corrupt(err) => {
+            eprintln!("wws: warning: quarantining corrupt settings backup ({err})");
+            quarantine_corrupt_backup(path).map_err(|qe| {
+                format!("corrupt settings backup ({err}) could not be quarantined: {qe}")
+            })?;
+            SavedSettings::default()
+        }
+    };
 
     if saved.dock_moving.is_none() {
         saved.dock_moving = Some(backend.get_spi_bool(SPI_GETDOCKMOVING)?);
@@ -584,13 +733,66 @@ pub(crate) fn apply_with_backend(
     Ok(passthrough)
 }
 
+/// Restores a single SPI boolean setting, verifying BOTH the in-memory SPI flag
+/// and its persisted `HKCU\Control Panel\Desktop` backing value so a crash
+/// during volatile elevated-window passthrough (in-memory `true`, persisted
+/// `"0"`) is never mistaken for a user re-enable.
+#[allow(clippy::too_many_arguments)]
+fn restore_spi_bool(
+    backend: &dyn SettingsBackend,
+    saved_orig: Option<bool>,
+    get_action: SYSTEM_PARAMETERS_INFO_ACTION,
+    set_action: SYSTEM_PARAMETERS_INFO_ACTION,
+    persisted_value_name: &str,
+    remaining_slot: &mut Option<bool>,
+    errors: &mut Vec<String>,
+    changed_any: &mut bool,
+) {
+    let Some(orig) = saved_orig else {
+        return;
+    };
+    match backend.get_spi_bool(get_action) {
+        Ok(current) => {
+            let persisted_is_disabled = if orig && current {
+                // In-memory SPI is `true`: distinguish a user re-enable
+                // (persisted == "1") from a crash during volatile elevated
+                // passthrough (persisted still == "0").
+                match backend.get_hkcu_sz(CONTROL_PANEL_DESKTOP_KEY, persisted_value_name) {
+                    Ok(val) => val.as_deref() == Some("0"),
+                    Err(e) => {
+                        *remaining_slot = Some(orig);
+                        errors.push(e);
+                        return;
+                    }
+                }
+            } else {
+                false
+            };
+
+            if (!current && orig != current) || persisted_is_disabled {
+                if let Err(e) = backend.set_spi_bool(set_action, orig) {
+                    *remaining_slot = Some(orig);
+                    errors.push(e);
+                } else {
+                    *changed_any = true;
+                }
+            }
+        }
+        Err(e) => {
+            *remaining_slot = Some(orig);
+            errors.push(e);
+        }
+    }
+}
+
 pub(crate) fn restore_with_backend(
     backend: &dyn SettingsBackend,
     path: &Path,
 ) -> Result<bool, String> {
     let saved = match load_saved(path)? {
-        Some(s) => s,
-        None => return Ok(false),
+        BackupLoad::Missing => return Ok(false),
+        BackupLoad::Loaded(saved) => saved,
+        BackupLoad::Corrupt(err) => return Err(err),
     };
 
     let mut remaining = SavedSettings::default();
@@ -599,48 +801,44 @@ pub(crate) fn restore_with_backend(
 
     // Restore SPI_SETWINARRANGING first so Windows accepts re-enabling
     // SPI_SETDOCKMOVING / SPI_SETSNAPSIZING when window arrangement was off.
-    if let Some(orig) = saved.win_arranging {
-        match backend.get_spi_bool(SPI_GETWINARRANGING) {
-            Ok(current) if !current => {
-                if orig != current {
-                    if let Err(e) = backend.set_spi_bool(SPI_SETWINARRANGING, orig) {
-                        remaining.win_arranging = Some(orig);
+    restore_spi_bool(
+        backend,
+        saved.win_arranging,
+        SPI_GETWINARRANGING,
+        SPI_SETWINARRANGING,
+        WINDOW_ARRANGEMENT_VALUE,
+        &mut remaining.win_arranging,
+        &mut errors,
+        &mut changed_any,
+    );
+
+    if let Some(orig_sz) = saved.window_arrangement_active.clone() {
+        match backend.get_hkcu_sz(CONTROL_PANEL_DESKTOP_KEY, WINDOW_ARRANGEMENT_VALUE) {
+            Ok(current) if current.as_deref() == Some("0") => match &orig_sz {
+                SavedRegSz::Value(orig_val) if orig_val != "0" => {
+                    if let Err(e) = backend.set_hkcu_sz(
+                        CONTROL_PANEL_DESKTOP_KEY,
+                        WINDOW_ARRANGEMENT_VALUE,
+                        orig_val,
+                    ) {
+                        remaining.window_arrangement_active = Some(orig_sz);
                         errors.push(e);
                     } else {
                         changed_any = true;
                     }
                 }
-            }
-            Ok(_) => {
-                // User manually re-enabled it; respect their setting.
-            }
-            Err(e) => {
-                remaining.win_arranging = Some(orig);
-                errors.push(e);
-            }
-        }
-    }
-
-    if let Some(orig_sz) = saved.window_arrangement_active.clone() {
-        match backend.get_hkcu_sz(CONTROL_PANEL_DESKTOP_KEY, WINDOW_ARRANGEMENT_VALUE) {
-            Ok(current) if current.as_deref() == Some("0") => {
-                let res = match &orig_sz {
-                    SavedRegSz::Value(orig_val) if orig_val != "0" => backend.set_hkcu_sz(
-                        CONTROL_PANEL_DESKTOP_KEY,
-                        WINDOW_ARRANGEMENT_VALUE,
-                        orig_val,
-                    ),
-                    SavedRegSz::Value(_) => Ok(()),
-                    SavedRegSz::Absent => backend
-                        .delete_hkcu_value(CONTROL_PANEL_DESKTOP_KEY, WINDOW_ARRANGEMENT_VALUE),
-                };
-                if let Err(e) = res {
-                    remaining.window_arrangement_active = Some(orig_sz);
-                    errors.push(e);
-                } else {
-                    changed_any = true;
+                SavedRegSz::Value(_) => {}
+                SavedRegSz::Absent => {
+                    if let Err(e) = backend
+                        .delete_hkcu_value(CONTROL_PANEL_DESKTOP_KEY, WINDOW_ARRANGEMENT_VALUE)
+                    {
+                        remaining.window_arrangement_active = Some(orig_sz);
+                        errors.push(e);
+                    } else {
+                        changed_any = true;
+                    }
                 }
-            }
+            },
             Ok(_) => {
                 // Already restored by SPI_SETWINARRANGING or changed by user.
             }
@@ -651,63 +849,54 @@ pub(crate) fn restore_with_backend(
         }
     }
 
-    if let Some(orig) = saved.dock_moving {
-        match backend.get_spi_bool(SPI_GETDOCKMOVING) {
-            Ok(current) if !current => {
-                if orig != current {
-                    if let Err(e) = backend.set_spi_bool(SPI_SETDOCKMOVING, orig) {
-                        remaining.dock_moving = Some(orig);
-                        errors.push(e);
-                    } else {
-                        changed_any = true;
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(e) => {
-                remaining.dock_moving = Some(orig);
-                errors.push(e);
-            }
-        }
-    }
+    restore_spi_bool(
+        backend,
+        saved.dock_moving,
+        SPI_GETDOCKMOVING,
+        SPI_SETDOCKMOVING,
+        DOCK_MOVING_VALUE,
+        &mut remaining.dock_moving,
+        &mut errors,
+        &mut changed_any,
+    );
 
-    if let Some(orig) = saved.snap_sizing {
-        match backend.get_spi_bool(SPI_GETSNAPSIZING) {
-            Ok(current) if !current => {
-                if orig != current {
-                    if let Err(e) = backend.set_spi_bool(SPI_SETSNAPSIZING, orig) {
-                        remaining.snap_sizing = Some(orig);
-                        errors.push(e);
-                    } else {
-                        changed_any = true;
-                    }
-                }
-            }
-            Ok(_) => {}
-            Err(e) => {
-                remaining.snap_sizing = Some(orig);
-                errors.push(e);
-            }
-        }
-    }
+    restore_spi_bool(
+        backend,
+        saved.snap_sizing,
+        SPI_GETSNAPSIZING,
+        SPI_SETSNAPSIZING,
+        SNAP_SIZING_VALUE,
+        &mut remaining.snap_sizing,
+        &mut errors,
+        &mut changed_any,
+    );
 
     for (name, orig_opt) in &saved.explorer_advanced {
+        // Defense in depth: only touch known allowlisted snap keys even if the
+        // JSON backup file in `%LOCALAPPDATA%` was modified externally.
+        if !EXPLORER_ADVANCED_DWORD_VALUES.contains(&name.as_str()) {
+            continue;
+        }
         match backend.get_hkcu_dword(EXPLORER_ADVANCED_KEY, name) {
-            Ok(Some(0)) => {
-                let res = match orig_opt {
-                    Some(orig_val) if *orig_val != 0 => {
-                        backend.set_hkcu_dword(EXPLORER_ADVANCED_KEY, name, *orig_val)
+            Ok(Some(0)) => match orig_opt {
+                Some(orig_val) if *orig_val != 0 => {
+                    if let Err(e) = backend.set_hkcu_dword(EXPLORER_ADVANCED_KEY, name, *orig_val) {
+                        remaining.explorer_advanced.insert(name.clone(), *orig_opt);
+                        errors.push(e);
+                    } else {
+                        changed_any = true;
                     }
-                    Some(_) => Ok(()),
-                    None => backend.delete_hkcu_value(EXPLORER_ADVANCED_KEY, name),
-                };
-                if let Err(e) = res {
-                    remaining.explorer_advanced.insert(name.clone(), *orig_opt);
-                    errors.push(e);
-                } else {
-                    changed_any = true;
                 }
-            }
+                Some(_) => {}
+                None => {
+                    if let Err(e) = backend.delete_hkcu_value(EXPLORER_ADVANCED_KEY, name) {
+                        remaining.explorer_advanced.insert(name.clone(), *orig_opt);
+                        errors.push(e);
+                    } else {
+                        changed_any = true;
+                    }
+                }
+            },
             Ok(_) => {
                 // User changed the value away from 0 (or deleted it); leave theirs intact.
             }
@@ -833,257 +1022,6 @@ impl Drop for SettingsGuard {
     }
 }
 
-/// Volatile (in-memory only, zero registry writes, zero broadcasts) SPI setter
-/// used to temporarily re-enable Windows native snapping while an elevated
-/// window is focused on a non-elevated install.
-pub(crate) trait PassthroughSpiBackend {
-    fn set_spi_volatile(&self, action: SYSTEM_PARAMETERS_INFO_ACTION, value: bool);
-}
-
-struct VolatileWin32SpiBackend;
-
-impl PassthroughSpiBackend for VolatileWin32SpiBackend {
-    fn set_spi_volatile(&self, action: SYSTEM_PARAMETERS_INFO_ACTION, value: bool) {
-        let _ = unsafe {
-            SystemParametersInfoW(
-                action,
-                u32::from(value),
-                None,
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-        };
-    }
-}
-
-/// Pure, unit-testable state machine toggling volatile Windows SPI snap flags
-/// when focus enters/leaves an elevated window on a non-elevated `wws` instance.
-pub(crate) struct PassthroughController<B: PassthroughSpiBackend> {
-    flags: PassthroughFlags,
-    active: bool,
-    backend: B,
-}
-
-impl<B: PassthroughSpiBackend> PassthroughController<B> {
-    pub fn new(flags: PassthroughFlags, backend: B) -> Self {
-        Self {
-            flags,
-            active: false,
-            backend,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn is_active(&self) -> bool {
-        self.active
-    }
-
-    /// Transitions passthrough state if needed. Returns `true` if a transition
-    /// occurred.
-    pub fn set_elevated_focus(&mut self, elevated_focused: bool) -> bool {
-        if elevated_focused == self.active || !self.flags.any() {
-            return false;
-        }
-        if elevated_focused {
-            // Enable SPI_SETWINARRANGING first so Windows accepts re-enabling
-            // SPI_SETDOCKMOVING and SPI_SETSNAPSIZING.
-            if self.flags.win_arranging {
-                self.backend.set_spi_volatile(SPI_SETWINARRANGING, true);
-            }
-            if self.flags.dock_moving {
-                self.backend.set_spi_volatile(SPI_SETDOCKMOVING, true);
-            }
-            if self.flags.snap_sizing {
-                self.backend.set_spi_volatile(SPI_SETSNAPSIZING, true);
-            }
-        } else {
-            if self.flags.dock_moving {
-                self.backend.set_spi_volatile(SPI_SETDOCKMOVING, false);
-            }
-            if self.flags.snap_sizing {
-                self.backend.set_spi_volatile(SPI_SETSNAPSIZING, false);
-            }
-            if self.flags.win_arranging {
-                self.backend.set_spi_volatile(SPI_SETWINARRANGING, false);
-            }
-        }
-        self.active = elevated_focused;
-        true
-    }
-}
-
-struct PassthroughThreadState {
-    controller: PassthroughController<VolatileWin32SpiBackend>,
-    tracer: Arc<Tracer>,
-}
-
-thread_local! {
-    static PASSTHROUGH_STATE: RefCell<Option<PassthroughThreadState>> = const { RefCell::new(None) };
-}
-
-fn evaluate_passthrough_for_hwnd(hwnd: HWND) {
-    let elevated_target = !hwnd.0.is_null() && is_foreground_elevated_inaccessible(hwnd);
-    PASSTHROUGH_STATE.with(|cell| {
-        if let Some(state) = cell.borrow_mut().as_mut() {
-            if state.controller.set_elevated_focus(elevated_target) {
-                state.tracer.trace(
-                    "elevated-snap-passthrough",
-                    json!({
-                        "active": elevated_target,
-                        "hwnd": hwnd.0 as isize,
-                    }),
-                );
-            }
-        }
-    });
-}
-
-unsafe extern "system" fn passthrough_win_event_proc(
-    _hook: HWINEVENTHOOK,
-    event: u32,
-    hwnd: HWND,
-    _id_object: i32,
-    _id_child: i32,
-    _id_event_thread: u32,
-    _time: u32,
-) {
-    if event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MOVESIZESTART {
-        evaluate_passthrough_for_hwnd(hwnd);
-    }
-}
-
-/// RAII focus watcher that temporarily restores regular Windows snapping
-/// (volatile in-memory SPI flags only) while an elevated window has focus on a
-/// non-elevated (`-Standard`) install, and re-disables it as soon as focus
-/// returns to a normal app.
-///
-/// Must be stopped/dropped BEFORE [`SettingsGuard::restore`].
-pub struct ElevatedSnapPassthrough {
-    thread_id: u32,
-    join_handle: Option<JoinHandle<()>>,
-}
-
-impl ElevatedSnapPassthrough {
-    /// Starts the focus watcher when running non-elevated and at least one
-    /// original Windows snap SPI flag was enabled. Returns `None` when running
-    /// elevated (since elevated `wws` snaps Admin windows directly) or when no
-    /// native snap flags were originally enabled.
-    pub fn start(flags: PassthroughFlags, tracer: Arc<Tracer>) -> Option<Self> {
-        if is_elevated() || !flags.any() {
-            return None;
-        }
-
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u32, String>>(1);
-        let join_handle = thread::Builder::new()
-            .name("wws-elevated-snap".to_string())
-            .spawn(move || {
-                let mut msg = MSG::default();
-                unsafe {
-                    let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
-                }
-
-                PASSTHROUGH_STATE.with(|cell| {
-                    *cell.borrow_mut() = Some(PassthroughThreadState {
-                        controller: PassthroughController::new(flags, VolatileWin32SpiBackend),
-                        tracer,
-                    });
-                });
-
-                let hook_fg = unsafe {
-                    SetWinEventHook(
-                        EVENT_SYSTEM_FOREGROUND,
-                        EVENT_SYSTEM_FOREGROUND,
-                        None,
-                        Some(passthrough_win_event_proc),
-                        0,
-                        0,
-                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                    )
-                };
-                let hook_move = unsafe {
-                    SetWinEventHook(
-                        EVENT_SYSTEM_MOVESIZESTART,
-                        EVENT_SYSTEM_MOVESIZESTART,
-                        None,
-                        Some(passthrough_win_event_proc),
-                        0,
-                        0,
-                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                    )
-                };
-
-                if hook_fg.is_invalid() && hook_move.is_invalid() {
-                    PASSTHROUGH_STATE.with(|cell| {
-                        *cell.borrow_mut() = None;
-                    });
-                    let _ = ready_tx.send(Err("SetWinEventHook failed".to_string()));
-                    return;
-                }
-
-                // Sync initial state against whichever window is currently focused.
-                let initial_fg = unsafe { GetForegroundWindow() };
-                evaluate_passthrough_for_hwnd(initial_fg);
-
-                let tid = unsafe { GetCurrentThreadId() };
-                let _ = ready_tx.send(Ok(tid));
-
-                loop {
-                    let ret = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
-                    if ret.0 <= 0 {
-                        break;
-                    }
-                    unsafe {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                    }
-                }
-
-                unsafe {
-                    if !hook_fg.is_invalid() {
-                        let _ = UnhookWinEvent(hook_fg);
-                    }
-                    if !hook_move.is_invalid() {
-                        let _ = UnhookWinEvent(hook_move);
-                    }
-                }
-
-                // Ensure volatile SPI flags return to disabled BEFORE
-                // SettingsGuard::restore inspects them.
-                PASSTHROUGH_STATE.with(|cell| {
-                    if let Some(mut state) = cell.borrow_mut().take() {
-                        state.controller.set_elevated_focus(false);
-                    }
-                });
-            })
-            .ok()?;
-
-        match ready_rx.recv() {
-            Ok(Ok(thread_id)) => Some(Self {
-                thread_id,
-                join_handle: Some(join_handle),
-            }),
-            _ => {
-                let _ = join_handle.join();
-                None
-            }
-        }
-    }
-
-    pub fn stop(&mut self) {
-        if let Some(handle) = self.join_handle.take() {
-            unsafe {
-                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-            }
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for ElevatedSnapPassthrough {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1094,6 +1032,7 @@ mod tests {
         dwords: RefCell<BTreeMap<(String, String), u32>>,
         sz: RefCell<BTreeMap<(String, String), String>>,
         broadcasts: RefCell<usize>,
+        spi_writes: RefCell<Vec<(u32, bool)>>,
     }
 
     impl MockBackend {
@@ -1123,12 +1062,21 @@ mod tests {
                 ),
                 "1".into(),
             );
+            sz.insert(
+                (CONTROL_PANEL_DESKTOP_KEY.into(), DOCK_MOVING_VALUE.into()),
+                "1".into(),
+            );
+            sz.insert(
+                (CONTROL_PANEL_DESKTOP_KEY.into(), SNAP_SIZING_VALUE.into()),
+                "1".into(),
+            );
 
             Self {
                 spi: RefCell::new(spi),
                 dwords: RefCell::new(dwords),
                 sz: RefCell::new(sz),
                 broadcasts: RefCell::new(0),
+                spi_writes: RefCell::new(Vec::new()),
             }
         }
 
@@ -1157,6 +1105,23 @@ mod tests {
             value: bool,
         ) -> Result<(), String> {
             self.spi.borrow_mut().insert(Self::spi_key(action), value);
+            self.spi_writes.borrow_mut().push((action.0, value));
+            let val_str = if value { "1" } else { "0" };
+            match action {
+                SPI_SETDOCKMOVING => {
+                    self.sz.borrow_mut().insert(
+                        (CONTROL_PANEL_DESKTOP_KEY.into(), DOCK_MOVING_VALUE.into()),
+                        val_str.into(),
+                    );
+                }
+                SPI_SETSNAPSIZING => {
+                    self.sz.borrow_mut().insert(
+                        (CONTROL_PANEL_DESKTOP_KEY.into(), SNAP_SIZING_VALUE.into()),
+                        val_str.into(),
+                    );
+                }
+                _ => {}
+            }
             Ok(())
         }
 
@@ -1184,11 +1149,7 @@ mod tests {
         }
 
         fn get_hkcu_sz(&self, subkey: &str, name: &str) -> Result<Option<String>, String> {
-            Ok(self
-                .sz
-                .borrow()
-                .get(&(subkey.into(), name.into()))
-                .cloned())
+            Ok(self.sz.borrow().get(&(subkey.into(), name.into())).cloned())
         }
 
         fn set_hkcu_sz(&self, subkey: &str, name: &str, value: &str) -> Result<(), String> {
@@ -1204,10 +1165,7 @@ mod tests {
     }
 
     fn temp_backup_path(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "wws_test_{tag}_{}.json",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("wws_test_{tag}_{}.json", std::process::id()))
     }
 
     #[test]
@@ -1216,7 +1174,6 @@ mod tests {
         let _ = fs::remove_file(&path);
         let mock = MockBackend::new_default_win11();
 
-        // First apply (default mode)
         apply_with_backend(&mock, &path, false).unwrap();
         assert!(path.exists());
         assert!(!mock.get_spi_bool(SPI_GETDOCKMOVING).unwrap());
@@ -1233,12 +1190,9 @@ mod tests {
             Some(0)
         );
 
-        // Simulate crash + restart (now with full_disable_snap = true):
-        // Existing saved originals MUST NOT be overwritten with 0/false!
         apply_with_backend(&mock, &path, true).unwrap();
         assert!(!mock.get_spi_bool(SPI_GETWINARRANGING).unwrap());
 
-        // Restore must bring back original true/1 values and delete absent keys
         let restored = restore_with_backend(&mock, &path).unwrap();
         assert!(restored);
         assert!(!path.exists());
@@ -1264,19 +1218,16 @@ mod tests {
         let mock = MockBackend::new_default_win11();
 
         apply_with_backend(&mock, &path, false).unwrap();
-        // User manually changes EnableSnapBar to 2 while running
         mock.set_hkcu_dword(EXPLORER_ADVANCED_KEY, "EnableSnapBar", 2)
             .unwrap();
 
         restore_with_backend(&mock, &path).unwrap();
         assert!(!path.exists());
-        // User's value 2 must NOT be clobbered back to 1
         assert_eq!(
             mock.get_hkcu_dword(EXPLORER_ADVANCED_KEY, "EnableSnapBar")
                 .unwrap(),
             Some(2)
         );
-        // Untouched key is restored to 1
         assert_eq!(
             mock.get_hkcu_dword(EXPLORER_ADVANCED_KEY, "SnapAssist")
                 .unwrap(),
@@ -1289,11 +1240,9 @@ mod tests {
         let path = temp_backup_path("absent_waa");
         let _ = fs::remove_file(&path);
         let mock = MockBackend::new_default_win11();
-        // Start with WindowArrangementActive absent from HKCU\Control Panel\Desktop.
         mock.delete_hkcu_value(CONTROL_PANEL_DESKTOP_KEY, WINDOW_ARRANGEMENT_VALUE)
             .unwrap();
 
-        // First apply in full_disable_snap mode writes "0" and persists Absent.
         apply_with_backend(&mock, &path, true).unwrap();
         assert_eq!(
             mock.get_hkcu_sz(CONTROL_PANEL_DESKTOP_KEY, WINDOW_ARRANGEMENT_VALUE)
@@ -1302,16 +1251,12 @@ mod tests {
             Some("0")
         );
 
-        // Simulate crash + restart in full_disable_snap mode: reloaded JSON must
-        // preserve SavedRegSz::Absent and NOT overwrite it with "0".
         apply_with_backend(&mock, &path, true).unwrap();
-        let reloaded = load_saved(&path).unwrap().unwrap();
-        assert_eq!(
-            reloaded.window_arrangement_active,
-            Some(SavedRegSz::Absent)
-        );
+        let BackupLoad::Loaded(reloaded) = load_saved(&path).unwrap() else {
+            panic!("expected loaded backup");
+        };
+        assert_eq!(reloaded.window_arrangement_active, Some(SavedRegSz::Absent));
 
-        // Restore must delete WindowArrangementActive back to absent and remove backup.
         assert!(restore_with_backend(&mock, &path).unwrap());
         assert!(!path.exists());
         assert_eq!(
@@ -1321,70 +1266,75 @@ mod tests {
         );
     }
 
-    struct RecordingSpiBackend {
-        calls: RefCell<Vec<(u32, bool)>>,
-    }
-
-    impl RecordingSpiBackend {
-        fn new() -> Self {
-            Self {
-                calls: RefCell::new(Vec::new()),
-            }
-        }
-    }
-
-    impl PassthroughSpiBackend for RecordingSpiBackend {
-        fn set_spi_volatile(&self, action: SYSTEM_PARAMETERS_INFO_ACTION, value: bool) {
-            self.calls.borrow_mut().push((action.0, value));
-        }
-    }
-
     #[test]
-    fn passthrough_controller_orders_spi_enables_and_disables_and_is_idempotent() {
-        let flags = PassthroughFlags {
-            win_arranging: true,
-            dock_moving: true,
-            snap_sizing: true,
-        };
-        let mut ctrl = PassthroughController::new(flags, RecordingSpiBackend::new());
-        assert!(!ctrl.is_active());
+    fn crash_during_volatile_passthrough_still_persists_spi_restore() {
+        let path = temp_backup_path("volatile_crash");
+        let _ = fs::remove_file(&path);
+        let mock = MockBackend::new_default_win11();
 
-        // Redundant false before ever active emits zero SPI calls.
-        assert!(!ctrl.set_elevated_focus(false));
-        assert!(ctrl.backend.calls.borrow().is_empty());
+        apply_with_backend(&mock, &path, true).unwrap();
+        // Simulate daemon dying while volatile passthrough temporarily flipped
+        // in-memory SPI flags back to `true`, leaving persisted HKCU values at "0".
+        mock.spi.borrow_mut().insert(SPI_GETWINARRANGING.0, true);
+        mock.spi.borrow_mut().insert(SPI_GETDOCKMOVING.0, true);
+        mock.spi.borrow_mut().insert(SPI_GETSNAPSIZING.0, true);
+        mock.spi_writes.borrow_mut().clear();
 
-        // Entering elevated focus enables SPI_SETWINARRANGING first, then dock/snap.
-        assert!(ctrl.set_elevated_focus(true));
-        assert!(ctrl.is_active());
+        assert!(restore_with_backend(&mock, &path).unwrap());
+        assert!(!path.exists());
         assert_eq!(
-            *ctrl.backend.calls.borrow(),
+            mock.get_hkcu_sz(CONTROL_PANEL_DESKTOP_KEY, DOCK_MOVING_VALUE)
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            mock.get_hkcu_sz(CONTROL_PANEL_DESKTOP_KEY, SNAP_SIZING_VALUE)
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            mock.get_hkcu_sz(CONTROL_PANEL_DESKTOP_KEY, WINDOW_ARRANGEMENT_VALUE)
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            *mock.spi_writes.borrow(),
             vec![
                 (SPI_SETWINARRANGING.0, true),
                 (SPI_SETDOCKMOVING.0, true),
                 (SPI_SETSNAPSIZING.0, true),
             ]
         );
+    }
 
-        // Redundant true emits zero extra calls.
-        ctrl.backend.calls.borrow_mut().clear();
-        assert!(!ctrl.set_elevated_focus(true));
-        assert!(ctrl.backend.calls.borrow().is_empty());
+    #[test]
+    fn restore_ignores_unknown_explorer_advanced_keys_from_backup() {
+        let path = temp_backup_path("allowlist");
+        let _ = fs::remove_file(&path);
+        let mock = MockBackend::new_default_win11();
+        mock.set_hkcu_dword(EXPLORER_ADVANCED_KEY, "UnrelatedKey", 0)
+            .unwrap();
 
-        // Leaving elevated focus disables dock/snap first, then SPI_SETWINARRANGING last.
-        assert!(ctrl.set_elevated_focus(false));
-        assert!(!ctrl.is_active());
+        let mut crafted = SavedSettings::default();
+        crafted
+            .explorer_advanced
+            .insert("UnrelatedKey".to_string(), Some(99));
+        save_atomic(&path, &crafted).unwrap();
+
+        assert!(restore_with_backend(&mock, &path).unwrap());
         assert_eq!(
-            *ctrl.backend.calls.borrow(),
-            vec![
-                (SPI_SETDOCKMOVING.0, false),
-                (SPI_SETSNAPSIZING.0, false),
-                (SPI_SETWINARRANGING.0, false),
-            ]
+            mock.get_hkcu_dword(EXPLORER_ADVANCED_KEY, "UnrelatedKey")
+                .unwrap(),
+            Some(0),
+            "unknown keys in backup JSON must never be written to HKCU"
         );
     }
 
     #[test]
-    fn passthrough_controller_respects_user_originally_disabled_flags() {
+    fn passthrough_flags_respect_user_originally_disabled_spi_flags() {
         let path = temp_backup_path("partial_passthrough");
         let _ = fs::remove_file(&path);
         let mock = MockBackend::new_default_win11();
@@ -1399,16 +1349,34 @@ mod tests {
                 snap_sizing: false,
             }
         );
-
-        let mut ctrl = PassthroughController::new(flags, RecordingSpiBackend::new());
-        assert!(ctrl.set_elevated_focus(true));
-        assert_eq!(
-            *ctrl.backend.calls.borrow(),
-            vec![
-                (SPI_SETWINARRANGING.0, true),
-                (SPI_SETDOCKMOVING.0, true),
-            ]
-        );
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn corrupt_backup_quarantine_overwrites_existing_corrupt_file_and_io_errors_preserve_backup() {
+        let path = temp_backup_path("corrupt_quarantine");
+        let corrupt = path.with_extension("json.corrupt");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&corrupt);
+
+        // Pre-populate `.json.corrupt` to prove repeat quarantine succeeds on Windows.
+        fs::write(&corrupt, "previous corrupt").unwrap();
+        fs::write(&path, "{not-valid-json").unwrap();
+
+        let mock = MockBackend::new_default_win11();
+        apply_with_backend(&mock, &path, false).unwrap();
+        assert_eq!(fs::read_to_string(&corrupt).unwrap(), "{not-valid-json");
+
+        // A path that fails with an I/O error (directory instead of file) must fail
+        // startup instead of discarding or overwriting the backup path.
+        let dir_path = temp_backup_path("io_error_dir");
+        let _ = fs::remove_dir_all(&dir_path);
+        fs::create_dir_all(&dir_path).unwrap();
+        assert!(apply_with_backend(&mock, &dir_path, false).is_err());
+        assert!(dir_path.is_dir());
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&corrupt);
+        let _ = fs::remove_dir_all(&dir_path);
     }
 }

@@ -5,32 +5,23 @@
 //! and crops the resulting DIB to `DWMWA_EXTENDED_FRAME_BOUNDS` so invisible
 //! Windows 10/11 resize borders are excluded.
 
-use std::ffi::c_void;
-use std::mem::size_of;
-use std::ptr;
-
 use windows::Win32::Foundation::{BOOL, HWND, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
-    MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetLayeredWindowAttributes, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect,
-    IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE, GWL_STYLE, WDA_NONE, WS_CAPTION,
-    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+    GetLayeredWindowAttributes, GetWindowDisplayAffinity, GetWindowLongPtrW, IsIconic, IsWindow,
+    IsWindowVisible, GWL_EXSTYLE, WDA_NONE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
 };
 
 use crate::core::geometry::Rect;
+use crate::win32::dib::{OwnedDib, DEFAULT_MAX_DIB_BYTES};
+use crate::win32::dpi::rect_from_win32 as dpi_rect_from_win32;
+use crate::win32::window::{is_borderless_fullscreen, raw_rect, visible_rect};
 
 /// Documented Win8.1+ `PrintWindow` flag that captures DirectComposition / D3D /
 /// Chromium / Electron / UWP surfaces cleanly without any OS capture border.
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 
-/// Defensive upper bound on capture dimensions to guard against pathological
-/// window sizes causing huge allocations.
+/// Defensive upper bound on capture dimensions (combined with [`DEFAULT_MAX_DIB_BYTES`]).
 const MAX_CAPTURE_DIM: i32 = 16_384;
 
 /// A cropped, top-down premultiplied BGRA snapshot of a window's visible frame.
@@ -51,122 +42,57 @@ impl Snapshot {
     pub fn size(&self) -> crate::core::geometry::Size {
         crate::core::geometry::Size::new(self.width as i32, self.height as i32)
     }
-}
 
-/// RAII guard for a screen `HDC` obtained via `GetDC(None)`.
-struct ScreenDcGuard(HDC);
-
-impl Drop for ScreenDcGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = ReleaseDC(HWND::default(), self.0);
-            }
+    /// Returns `true` if `bgra` has at least `width * height * 4` bytes.
+    #[inline]
+    pub(crate) fn has_valid_backing(&self) -> bool {
+        if self.width == 0 || self.height == 0 {
+            return false;
         }
+        (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .is_some_and(|needed| self.bgra.len() >= needed)
     }
 }
 
-/// RAII guard for a memory `HDC` created via `CreateCompatibleDC`.
-struct MemDcGuard(HDC);
-
-impl Drop for MemDcGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = DeleteDC(self.0);
-            }
-        }
-    }
+/// Reusable thread-local DIB scratch buffer for repeated `PrintWindow` captures
+/// within a single animation so Tier 1 retries avoid reallocating large DIBs.
+#[derive(Default)]
+pub(crate) struct CaptureScratch {
+    dib: Option<OwnedDib>,
 }
 
-/// RAII guard for an `HBITMAP` created via `CreateDIBSection`.
-struct BitmapGuard(HBITMAP);
-
-impl Drop for BitmapGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            unsafe {
-                let _ = DeleteObject(self.0);
-            }
+impl CaptureScratch {
+    fn acquire(&mut self, width: u32, height: u32) -> Option<&mut OwnedDib> {
+        let needs_alloc = self
+            .dib
+            .as_ref()
+            .is_none_or(|d| d.width() != width || d.height() != height);
+        if needs_alloc {
+            self.dib = OwnedDib::new(width, height, DEFAULT_MAX_DIB_BYTES);
+        } else if let Some(d) = self.dib.as_mut() {
+            d.clear_all();
         }
-    }
-}
-
-/// RAII guard restoring the previously selected `HGDIOBJ` into a memory DC before
-/// either the DC or the bitmap is deleted.
-struct SelectGuard {
-    hdc: HDC,
-    prev: HGDIOBJ,
-}
-
-impl Drop for SelectGuard {
-    fn drop(&mut self) {
-        if !self.hdc.is_invalid() && !self.prev.is_invalid() {
-            unsafe {
-                let _ = SelectObject(self.hdc, self.prev);
-            }
-        }
+        self.dib.as_mut()
     }
 }
 
 /// Convert a Win32 `RECT` into a `core::geometry::Rect`.
 #[inline]
 pub fn rect_from_win32(r: RECT) -> Rect {
-    Rect::from_ltrb(r.left, r.top, r.right, r.bottom)
+    dpi_rect_from_win32(r)
 }
 
 /// Query the window's visible on-screen frame (`DWMWA_EXTENDED_FRAME_BOUNDS`),
 /// falling back to `GetWindowRect` if DWM cannot report it.
 pub fn visible_frame_rect(hwnd: HWND) -> Option<Rect> {
-    if hwnd.is_invalid() {
-        return None;
-    }
-    unsafe {
-        if !IsWindow(hwnd).as_bool() {
-            return None;
-        }
-        let mut ext = RECT::default();
-        let hr = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut ext as *mut RECT as *mut c_void,
-            size_of::<RECT>() as u32,
-        );
-        if hr.is_ok() {
-            let r = rect_from_win32(ext);
-            if !r.is_empty() {
-                return Some(r);
-            }
-        }
-        let mut wr = RECT::default();
-        if GetWindowRect(hwnd, &mut wr).is_ok() {
-            let r = rect_from_win32(wr);
-            if !r.is_empty() {
-                return Some(r);
-            }
-        }
-    }
-    None
+    visible_rect(hwnd).filter(|r| !r.is_empty())
 }
 
 /// Query the raw Win32 `GetWindowRect` (including invisible resize borders).
 pub fn window_rect(hwnd: HWND) -> Option<Rect> {
-    if hwnd.is_invalid() {
-        return None;
-    }
-    unsafe {
-        if !IsWindow(hwnd).as_bool() {
-            return None;
-        }
-        let mut wr = RECT::default();
-        if GetWindowRect(hwnd, &mut wr).is_ok() {
-            let r = rect_from_win32(wr);
-            if !r.is_empty() {
-                return Some(r);
-            }
-        }
-    }
-    None
+    raw_rect(hwnd).filter(|r| !r.is_empty())
 }
 
 /// Returns `true` if the window has display-affinity protection (`WDA_MONITOR`
@@ -176,6 +102,7 @@ pub fn is_window_protected(hwnd: HWND) -> bool {
         return true;
     }
     let mut affinity: u32 = 0;
+    // SAFETY: `affinity` is a valid stack `u32` out-parameter for `GetWindowDisplayAffinity`.
     unsafe {
         if GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok() {
             return affinity != WDA_NONE.0;
@@ -187,34 +114,7 @@ pub fn is_window_protected(hwnd: HWND) -> bool {
 /// Returns `true` if `hwnd` appears to be a borderless fullscreen window covering
 /// its entire monitor bounds (games, video players, presentations).
 pub fn is_window_fullscreen(hwnd: HWND) -> bool {
-    if hwnd.is_invalid() {
-        return false;
-    }
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        if (style & WS_CAPTION.0) != 0 {
-            return false;
-        }
-        let Some(bounds) = visible_frame_rect(hwnd) else {
-            return false;
-        };
-        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if hmon.is_invalid() {
-            return false;
-        }
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(hmon, &mut info).as_bool() {
-            return false;
-        }
-        let mon = rect_from_win32(info.rcMonitor);
-        bounds.x <= mon.x
-            && bounds.y <= mon.y
-            && bounds.right() >= mon.right()
-            && bounds.bottom() >= mon.bottom()
-    }
+    is_borderless_fullscreen(hwnd)
 }
 
 /// Returns `true` if `hwnd` is safe for Tier 1 temporary concealment
@@ -228,16 +128,18 @@ pub fn is_tier1_compatible(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return false;
     }
+    // SAFETY: Read-only Win32 window state queries on a non-null HWND.
     unsafe {
-        if !IsWindow(hwnd).as_bool()
-            || !IsWindowVisible(hwnd).as_bool()
-            || IsIconic(hwnd).as_bool()
+        if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
         {
             return false;
         }
-        if is_window_protected(hwnd) || is_window_fullscreen(hwnd) {
-            return false;
-        }
+    }
+    if is_window_protected(hwnd) || is_window_fullscreen(hwnd) {
+        return false;
+    }
+    // SAFETY: Read-only `GWL_EXSTYLE` query and optional layered-attribute probe.
+    unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         if (ex_style & WS_EX_NOREDIRECTIONBITMAP.0) != 0 {
             return false;
@@ -280,8 +182,11 @@ pub(crate) fn compute_crop_region(win_rect: Rect, ext_rect: Rect) -> Option<(u32
 
 /// Returns `true` if every byte in the captured BGRA slice is zero (indicating a
 /// failed, blank, or DRM-protected capture).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_all_zero_bgra(bgra: &[u8]) -> bool {
-    // Check 8 bytes at a time for speed on 4K captures.
+    // SAFETY: Reinterpreting a `&[u8]` slice as aligned `&[u64]` words is sound
+    // because `u64` has no invalid bit patterns and `align_to` handles unaligned
+    // prefix/suffix bytes safely.
     let (prefix, aligned, suffix) = unsafe { bgra.align_to::<u64>() };
     prefix.iter().all(|&b| b == 0)
         && aligned.iter().all(|&w| w == 0)
@@ -291,9 +196,10 @@ pub(crate) fn is_all_zero_bgra(bgra: &[u8]) -> bool {
 /// Crop a top-down 32-bit BGRA buffer and normalize its alpha channel into valid
 /// premultiplied BGRA for `UpdateLayeredWindow`.
 ///
-/// - For standard opaque windows (`preserve_alpha == false`), forces `alpha = 255`
-///   inside the visible extended frame bounds because GDI widgets commonly leave
-///   the alpha byte at `0` in `PrintWindow` DIBs.
+/// Uses a single streaming pass over source rows (zero redundant full-buffer
+/// zero-fill or extra scan passes for the common opaque path):
+/// - For standard opaque windows (`preserve_alpha == false`), detects whether
+///   any non-zero byte exists while copying rows and setting `alpha = 255`.
 /// - For already-layered windows (`preserve_alpha == true`), preserves alpha if
 ///   any non-zero alpha is present (clamping RGB <= alpha for premultiplied
 ///   correctness), or promotes to opaque if RGB is present with all-zero alpha.
@@ -311,27 +217,51 @@ pub(crate) fn crop_and_normalize_bgra(
     let src_stride = (src_width as usize).checked_mul(4)?;
     let x_offset = (crop_x as usize).checked_mul(4)?;
 
-    let mut out = vec![0u8; total_bytes];
-    for row in 0..(crop_h as usize) {
-        let src_start = (crop_y as usize + row).checked_mul(src_stride)?.checked_add(x_offset)?;
-        let src_end = src_start.checked_add(row_bytes)?;
-        if src_end > src.len() {
-            return None;
-        }
-        let dst_start = row * row_bytes;
-        out[dst_start..dst_start + row_bytes].copy_from_slice(&src[src_start..src_end]);
-    }
-
-    if is_all_zero_bgra(&out) {
+    if crop_w == 0 || crop_h == 0 {
         return None;
     }
 
+    // Validate the final row's bounds upfront so the inner loop has no overflow checks.
+    let last_src_end = (crop_y as usize)
+        .checked_add(crop_h as usize - 1)?
+        .checked_mul(src_stride)?
+        .checked_add(x_offset)?
+        .checked_add(row_bytes)?;
+    if last_src_end > src.len() {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(total_bytes);
+    let mut any_nonzero = 0u8;
+
     if !preserve_alpha {
-        for px in out.as_chunks_mut::<4>().0 {
-            px[3] = 255;
+        for row in 0..(crop_h as usize) {
+            let src_start = (crop_y as usize + row) * src_stride + x_offset;
+            let src_row = &src[src_start..src_start + row_bytes];
+            for px in src_row.as_chunks::<4>().0 {
+                any_nonzero |= px[0] | px[1] | px[2] | px[3];
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        if any_nonzero == 0 {
+            return None;
         }
     } else {
-        let has_nonzero_alpha = out.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
+        let mut has_nonzero_alpha = false;
+        for row in 0..(crop_h as usize) {
+            let src_start = (crop_y as usize + row) * src_stride + x_offset;
+            let src_row = &src[src_start..src_start + row_bytes];
+            for px in src_row.as_chunks::<4>().0 {
+                any_nonzero |= px[0] | px[1] | px[2] | px[3];
+                if px[3] != 0 {
+                    has_nonzero_alpha = true;
+                }
+                out.extend_from_slice(px);
+            }
+        }
+        if any_nonzero == 0 {
+            return None;
+        }
         if !has_nonzero_alpha {
             for px in out.as_chunks_mut::<4>().0 {
                 px[3] = 255;
@@ -363,98 +293,80 @@ pub fn capture_window(hwnd: HWND) -> Option<Snapshot> {
     if hwnd.is_invalid() {
         return None;
     }
+    // SAFETY: Read-only `GWL_EXSTYLE` query on a non-null HWND.
     let is_layered = unsafe {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         (ex_style & WS_EX_LAYERED.0) != 0
     };
-    capture_window_with_alpha(hwnd, is_layered)
+    let mut scratch = CaptureScratch::default();
+    capture_window_with_scratch(hwnd, is_layered, &mut scratch)
 }
 
-/// Capture a borderless snapshot of `hwnd` with an explicit `preserve_alpha` flag.
+/// Capture a borderless snapshot of `hwnd` with an explicit `preserve_alpha` flag
+/// and a reusable [`CaptureScratch`] DIB buffer.
 ///
 /// Used by Tier 1 when `ConcealGuard` has temporarily added `WS_EX_LAYERED` to an
 /// otherwise opaque window, ensuring GDI client areas are never left with alpha=0 holes.
-pub(crate) fn capture_window_with_alpha(hwnd: HWND, preserve_alpha: bool) -> Option<Snapshot> {
+pub(crate) fn capture_window_with_scratch(
+    hwnd: HWND,
+    preserve_alpha: bool,
+    scratch: &mut CaptureScratch,
+) -> Option<Snapshot> {
     if hwnd.is_invalid() {
         return None;
     }
 
-    unsafe {
-        if !IsWindow(hwnd).as_bool()
-            || !IsWindowVisible(hwnd).as_bool()
-            || IsIconic(hwnd).as_bool()
-        {
-            return None;
-        }
-        if is_window_protected(hwnd) {
-            return None;
-        }
+    // SAFETY: Read-only Win32 window state queries on a non-null HWND.
+    let eligible = unsafe {
+        IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool()
+    };
+    if !eligible || is_window_protected(hwnd) {
+        return None;
+    }
 
-        let win_rect = window_rect(hwnd)?;
-        if win_rect.width <= 0
-            || win_rect.height <= 0
-            || win_rect.width > MAX_CAPTURE_DIM
-            || win_rect.height > MAX_CAPTURE_DIM
-        {
-            return None;
-        }
-        let ext_rect = visible_frame_rect(hwnd).unwrap_or(win_rect);
-        let (crop_x, crop_y, crop_w, crop_h) = compute_crop_region(win_rect, ext_rect)?;
+    let win_rect = window_rect(hwnd)?;
+    if win_rect.width <= 0
+        || win_rect.height <= 0
+        || win_rect.width > MAX_CAPTURE_DIM
+        || win_rect.height > MAX_CAPTURE_DIM
+    {
+        return None;
+    }
+    let ext_rect = visible_frame_rect(hwnd).unwrap_or(win_rect);
+    let (crop_x, crop_y, crop_w, crop_h) = compute_crop_region(win_rect, ext_rect)?;
 
-        let screen_dc = ScreenDcGuard(GetDC(HWND::default()));
-        if screen_dc.0.is_invalid() {
-            return None;
-        }
+    let dib = scratch.acquire(win_rect.width as u32, win_rect.height as u32)?;
 
-        let mem_dc = MemDcGuard(CreateCompatibleDC(screen_dc.0));
-        if mem_dc.0.is_invalid() {
-            return None;
-        }
+    // First try PW_RENDERFULLCONTENT (captures DComp/Chromium/Electron/UWP).
+    // IMPORTANT: Never create a Rust `&[u8]` slice over DIB memory before
+    // `PrintWindow` finishes writing; `dib.flush_and_bytes()` calls `GdiFlush()`
+    // and returns a fresh, tightly-scoped read slice strictly AFTER GDI returns.
+    // SAFETY: `hwnd` is a valid visible window and `dib.hdc()` is our owned
+    // memory DC with no live Rust reference to its backing DIB bits.
+    let ok: BOOL = unsafe { PrintWindow(hwnd, dib.hdc(), PW_RENDERFULLCONTENT) };
+    let mut captured = if ok.as_bool() {
+        let src_slice = dib.flush_and_bytes();
+        crop_and_normalize_bgra(
+            src_slice,
+            win_rect.width as u32,
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+            preserve_alpha,
+        )
+    } else {
+        None
+    };
 
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: win_rect.width,
-                // Negative height => top-down DIB matching screen scanline order.
-                biHeight: -win_rect.height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            },
-            bmiColors: [Default::default()],
-        };
-
-        let mut bits: *mut c_void = ptr::null_mut();
-        let bitmap = BitmapGuard(
-            CreateDIBSection(mem_dc.0, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?,
-        );
-        if bitmap.0.is_invalid() || bits.is_null() {
-            return None;
-        }
-
-        let prev = SelectObject(mem_dc.0, bitmap.0);
-        if prev.is_invalid() {
-            return None;
-        }
-        let _select_guard = SelectGuard {
-            hdc: mem_dc.0,
-            prev,
-        };
-
-        let total_src_bytes = (win_rect.width as usize)
-            .checked_mul(win_rect.height as usize)?
-            .checked_mul(4)?;
-        let src_slice = std::slice::from_raw_parts(bits as *const u8, total_src_bytes);
-
-        // First try PW_RENDERFULLCONTENT (captures DComp/Chromium/Electron/UWP).
-        let ok: BOOL = PrintWindow(hwnd, mem_dc.0, PW_RENDERFULLCONTENT);
-        let mut captured = if ok.as_bool() {
-            crop_and_normalize_bgra(
+    // Fallback to standard PrintWindow(0) if PW_RENDERFULLCONTENT failed or was blank.
+    if captured.is_none() {
+        dib.clear_all();
+        // SAFETY: `dib.clear_all()` dropped its mutable slice before `PrintWindow`
+        // mutates the DIB backing memory.
+        if unsafe { PrintWindow(hwnd, dib.hdc(), PRINT_WINDOW_FLAGS(0)) }.as_bool() {
+            let src_slice = dib.flush_and_bytes();
+            captured = crop_and_normalize_bgra(
                 src_slice,
                 win_rect.width as u32,
                 crop_x,
@@ -462,42 +374,24 @@ pub(crate) fn capture_window_with_alpha(hwnd: HWND, preserve_alpha: bool) -> Opt
                 crop_w,
                 crop_h,
                 preserve_alpha,
-            )
-        } else {
-            None
-        };
-
-        // Fallback to standard PrintWindow(0) if PW_RENDERFULLCONTENT failed or was blank.
-        if captured.is_none() {
-            ptr::write_bytes(bits as *mut u8, 0, total_src_bytes);
-            if PrintWindow(hwnd, mem_dc.0, PRINT_WINDOW_FLAGS(0)).as_bool() {
-                captured = crop_and_normalize_bgra(
-                    src_slice,
-                    win_rect.width as u32,
-                    crop_x,
-                    crop_y,
-                    crop_w,
-                    crop_h,
-                    preserve_alpha,
-                );
-            }
+            );
         }
-
-        let bgra = captured?;
-        let bounds = Rect::new(
-            win_rect.x + crop_x as i32,
-            win_rect.y + crop_y as i32,
-            crop_w as i32,
-            crop_h as i32,
-        );
-
-        Some(Snapshot {
-            width: crop_w,
-            height: crop_h,
-            bgra,
-            bounds,
-        })
     }
+
+    let bgra = captured?;
+    let bounds = Rect::new(
+        win_rect.x + crop_x as i32,
+        win_rect.y + crop_y as i32,
+        crop_w as i32,
+        crop_h as i32,
+    );
+
+    Some(Snapshot {
+        width: crop_w,
+        height: crop_h,
+        bgra,
+        bounds,
+    })
 }
 
 #[cfg(test)]

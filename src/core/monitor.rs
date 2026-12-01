@@ -24,25 +24,24 @@ pub struct MonitorRect {
     pub primary: bool,
 }
 
+/// Scale a logical 96-DPI pixel count to physical pixels at `dpi` (defaulting to 96 if `< 96`).
+#[inline]
+pub fn scale_px_for_dpi(logical_px: i32, dpi: u32) -> i32 {
+    let eff = dpi.max(96) as i64;
+    let scaled = (logical_px as i64 * eff + 48) / 96;
+    scaled.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
 impl MonitorRect {
     /// Scale factor relative to 96 DPI (e.g. `1.0`, `1.25`, `1.5`, `2.0`).
     pub fn scale_factor(self) -> f64 {
-        let dpi = if self.scale_dpi == 0 {
-            96
-        } else {
-            self.scale_dpi
-        };
+        let dpi = self.scale_dpi.max(96);
         dpi as f64 / 96.0
     }
 
     /// Scale a logical 96-DPI pixel count to physical pixels on this monitor.
     pub fn scale_px(self, logical_px: i32) -> i32 {
-        let dpi = if self.scale_dpi == 0 {
-            96
-        } else {
-            self.scale_dpi
-        };
-        ((logical_px as i64 * dpi as i64 + 48) / 96) as i32
+        scale_px_for_dpi(logical_px, self.scale_dpi)
     }
 }
 
@@ -75,9 +74,8 @@ pub fn find_neighbor(
                 }
                 let gap = cur.left() - cand.right();
                 let ov = cur.bottom().min(cand.bottom()) - cur.top().max(cand.top());
-                let cdiff = ((cur.top() + cur.bottom()) as i64
-                    - (cand.top() + cand.bottom()) as i64)
-                    .abs();
+                let cdiff =
+                    ((cur.top() + cur.bottom()) as i64 - (cand.top() + cand.bottom()) as i64).abs();
                 (gap, ov, cdiff)
             }
             Direction::Right => {
@@ -86,9 +84,8 @@ pub fn find_neighbor(
                 }
                 let gap = cand.left() - cur.right();
                 let ov = cur.bottom().min(cand.bottom()) - cur.top().max(cand.top());
-                let cdiff = ((cur.top() + cur.bottom()) as i64
-                    - (cand.top() + cand.bottom()) as i64)
-                    .abs();
+                let cdiff =
+                    ((cur.top() + cur.bottom()) as i64 - (cand.top() + cand.bottom()) as i64).abs();
                 (gap, ov, cdiff)
             }
             Direction::Up => {
@@ -97,9 +94,8 @@ pub fn find_neighbor(
                 }
                 let gap = cur.top() - cand.bottom();
                 let ov = cur.right().min(cand.right()) - cur.left().max(cand.left());
-                let cdiff = ((cur.left() + cur.right()) as i64
-                    - (cand.left() + cand.right()) as i64)
-                    .abs();
+                let cdiff =
+                    ((cur.left() + cur.right()) as i64 - (cand.left() + cand.right()) as i64).abs();
                 (gap, ov, cdiff)
             }
             Direction::Down => {
@@ -108,9 +104,8 @@ pub fn find_neighbor(
                 }
                 let gap = cand.top() - cur.bottom();
                 let ov = cur.right().min(cand.right()) - cur.left().max(cand.left());
-                let cdiff = ((cur.left() + cur.right()) as i64
-                    - (cand.left() + cand.right()) as i64)
-                    .abs();
+                let cdiff =
+                    ((cur.left() + cur.right()) as i64 - (cand.left() + cand.right()) as i64).abs();
                 (gap, ov, cdiff)
             }
         };
@@ -140,9 +135,7 @@ pub fn find_neighbor(
 
 /// Find the monitor index whose `bounds` contain `(x, y)`.
 pub fn monitor_containing_point(monitors: &[MonitorRect], x: i32, y: i32) -> Option<usize> {
-    monitors
-        .iter()
-        .position(|m| m.bounds.contains_point(x, y))
+    monitors.iter().position(|m| m.bounds.contains_point(x, y))
 }
 
 /// Find the monitor index that best owns `rect` (largest intersection area,

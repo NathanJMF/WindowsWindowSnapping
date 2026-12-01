@@ -33,8 +33,8 @@ impl Rect {
         Self {
             x: left,
             y: top,
-            width: right - left,
-            height: bottom - top,
+            width: right.saturating_sub(left),
+            height: bottom.saturating_sub(top),
         }
     }
 
@@ -47,11 +47,11 @@ impl Rect {
     }
 
     pub const fn right(self) -> i32 {
-        self.x + self.width
+        self.x.saturating_add(self.width)
     }
 
     pub const fn bottom(self) -> i32 {
-        self.y + self.height
+        self.y.saturating_add(self.height)
     }
 
     pub const fn size(self) -> Size {
@@ -328,8 +328,8 @@ pub fn zoom_for(frame: Size, slot: Rect) -> Option<Zoom> {
     if frame.width <= 0 || frame.height <= 0 {
         return None;
     }
-    let scale = (slot.width as f64 / frame.width as f64)
-        .min(slot.height as f64 / frame.height as f64);
+    let scale =
+        (slot.width as f64 / frame.width as f64).min(slot.height as f64 / frame.height as f64);
     if scale < MIN_ZOOM {
         return None;
     }
@@ -351,8 +351,8 @@ pub fn grown_frame(slot: Rect, area: Rect, minimum: Size) -> Option<Rect> {
     }
     let axis = |slot_start: i32, slot_size: i32, area_start: i32, area_size: i32, min_size: i32| {
         let length = slot_size.max(min_size);
-        let past_middle =
-            (slot_start as f64 + slot_size as f64 / 2.0) > (area_start as f64 + area_size as f64 / 2.0);
+        let past_middle = (slot_start as f64 + slot_size as f64 / 2.0)
+            > (area_start as f64 + area_size as f64 / 2.0);
         let from = if past_middle {
             slot_start + slot_size - length
         } else {

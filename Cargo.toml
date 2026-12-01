@@ -2,6 +2,7 @@
 name = "windows_window_snapping"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Ubuntu-style keyboard and mouse window snapping with smooth animations for Windows"
 license = "MIT"
 repository = "https://github.com/NathanJMF/WindowsWindowSnapping"
@@ -32,13 +33,34 @@ features = [
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_Shell",
+    "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
+    "Win32_System_Com",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_LibraryLoader",
     "Win32_System_Console",
     "Win32_Security",
     "Win32_Security_Authorization",
 ]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+keyword_idents_2024 = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+redundant_clone = "warn"
+needless_pass_by_value = "warn"
+manual_let_else = "warn"

@@ -29,7 +29,7 @@ use crate::win32::dpi::{dpi_for_window, enumerate_monitors};
 use crate::win32::window::{place_window_with_restore, PlacementResult};
 
 /// Combined configuration for [`MouseController`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct MouseConfig {
     pub zones: ZoneConfig,
     /// Enable custom `WH_MOUSE_LL` + `WM_NCHITTEST(HTCAPTION)` drag-from-maximize
@@ -265,7 +265,7 @@ impl MouseController {
         let dispatch_join = thread::Builder::new()
             .name("wws-mouse-ctrl".to_string())
             .spawn(move || {
-                run_controller_loop(drag_rx, preview, store_for_loop, tracer, handler);
+                run_controller_loop(&drag_rx, preview, &store_for_loop, &tracer, handler);
             })
             .map_err(|e| format!("failed to spawn mouse controller thread: {e}"))?;
 
@@ -314,46 +314,38 @@ impl Drop for MouseController {
 }
 
 fn run_controller_loop<H: MouseSnapHandler>(
-    drag_rx: mpsc::Receiver<DragEvent>,
+    drag_rx: &mpsc::Receiver<DragEvent>,
     preview: PreviewOverlay,
-    untiled_store: Arc<UntiledStore>,
-    tracer: Arc<Tracer>,
+    untiled_store: &Arc<UntiledStore>,
+    tracer: &Arc<Tracer>,
     mut handler: H,
 ) {
     while let Ok(event) = drag_rx.recv() {
         match event {
             DragEvent::DragStarted { hwnd, initial_rect } => {
-                if tracer.is_enabled() {
-                    tracer.trace(
-                        "mouse-drag-start",
-                        json!({
-                            "hwnd": hwnd,
-                            "rect": initial_rect,
-                        }),
-                    );
-                }
+                tracer.trace_with("mouse-drag-start", || {
+                    json!({
+                        "hwnd": hwnd,
+                        "rect": initial_rect,
+                    })
+                });
                 handler.on_drag_started(hwnd_from_raw(hwnd));
             }
             DragEvent::ResizeDetected { hwnd } => {
                 preview.hide_immediate();
-                if tracer.is_enabled() {
-                    tracer.trace("mouse-drag-resize", json!({ "hwnd": hwnd }));
-                }
+                tracer.trace_with("mouse-drag-resize", || json!({ "hwnd": hwnd }));
                 handler.on_resized(hwnd_from_raw(hwnd));
             }
             DragEvent::Untiled {
                 hwnd,
                 restored_rect,
             } => {
-                if tracer.is_enabled() {
-                    tracer.trace(
-                        "mouse-untile",
-                        json!({
-                            "hwnd": hwnd,
-                            "restored": restored_rect,
-                        }),
-                    );
-                }
+                tracer.trace_with("mouse-untile", || {
+                    json!({
+                        "hwnd": hwnd,
+                        "restored": restored_rect,
+                    })
+                });
                 handler.on_untiled(hwnd_from_raw(hwnd), restored_rect);
             }
             DragEvent::ZoneChanged { hwnd, hit, monitor } => {
@@ -364,24 +356,19 @@ fn run_controller_loop<H: MouseSnapHandler>(
                             .map(|m| m.scale_dpi)
                             .unwrap_or_else(|| dpi_for_window(win));
                         preview.show_zone(zone_hit.target_rect, win, dpi);
-                        if tracer.is_enabled() {
-                            tracer.trace(
-                                "mouse-zone-enter",
-                                json!({
-                                    "hwnd": hwnd,
-                                    "zone": zone_hit.zone,
-                                    "monitor": zone_hit.monitor_idx,
-                                    "shared": zone_hit.is_shared_edge,
-                                    "target": zone_hit.target_rect,
-                                }),
-                            );
-                        }
+                        tracer.trace_with("mouse-zone-enter", || {
+                            json!({
+                                "hwnd": hwnd,
+                                "zone": zone_hit.zone,
+                                "monitor": zone_hit.monitor_idx,
+                                "shared": zone_hit.is_shared_edge,
+                                "target": zone_hit.target_rect,
+                            })
+                        });
                     }
                     None => {
                         preview.fade_out();
-                        if tracer.is_enabled() {
-                            tracer.trace("mouse-zone-leave", json!({ "hwnd": hwnd }));
-                        }
+                        tracer.trace_with("mouse-zone-leave", || json!({ "hwnd": hwnd }));
                     }
                 }
             }
@@ -409,38 +396,33 @@ fn run_controller_loop<H: MouseSnapHandler>(
                     monitor,
                     was_resize,
                     cancelled,
-                    &untiled_store,
+                    untiled_store,
                 ) {
-                    if tracer.is_enabled() {
-                        tracer.trace(
-                            "mouse-snap-commit",
-                            json!({
-                                "hwnd": req.hwnd,
-                                "zone": req.zone,
-                                "maximize": req.maximize,
-                                "monitor": req.monitor_idx,
-                                "from": req.from_rect,
-                                "target": req.target_rect,
-                                "untiled": req.untiled_rect,
-                            }),
-                        );
-                    }
+                    tracer.trace_with("mouse-snap-commit", || {
+                        json!({
+                            "hwnd": req.hwnd,
+                            "zone": req.zone,
+                            "maximize": req.maximize,
+                            "monitor": req.monitor_idx,
+                            "from": req.from_rect,
+                            "target": req.target_rect,
+                            "untiled": req.untiled_rect,
+                        })
+                    });
                     handler.on_snap(req);
-                } else if tracer.is_enabled() {
-                    tracer.trace(
-                        "mouse-drag-end",
+                } else {
+                    tracer.trace_with("mouse-drag-end", || {
                         json!({
                             "hwnd": hwnd,
                             "was_resize": was_resize,
                             "cancelled": cancelled,
-                        }),
-                    );
+                        })
+                    });
                 }
             }
             DragEvent::WindowDestroyed { hwnd } => {
-                let win = hwnd_from_raw(hwnd);
-                untiled_store.remove(win);
-                handler.on_window_destroyed(win);
+                // `drag_tracker` already evicted `hwnd` from `untiled_store`.
+                handler.on_window_destroyed(hwnd_from_raw(hwnd));
             }
         }
     }

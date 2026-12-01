@@ -207,7 +207,10 @@ fn opposite_half_passes_through_full_without_crossing() {
 #[test]
 fn opposite_arrow_from_quarter_removes_only_reversed_axis() {
     assert_eq!(
-        sequence(&[Direction::Up, Direction::Left, Direction::Right], |_| false)[2].layout,
+        sequence(&[Direction::Up, Direction::Left, Direction::Right], |_| {
+            false
+        })[2]
+            .layout,
         Layout::new(None, Some(Vertical::Up))
     );
 

@@ -6,13 +6,11 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{
-    CloseHandle, BOOL, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, RECT, WPARAM,
-};
+use windows::Win32::Foundation::{BOOL, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
-    DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_VISIBLE_FRAME_BORDER_THICKNESS,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
     DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
@@ -24,17 +22,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
     IsIconic, IsWindow, IsWindowVisible, IsZoomed, SendMessageTimeoutW, SetWindowPlacement,
     SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, SMTO_ABORTIFHUNG, SMTO_BLOCK,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOWMAXIMIZED,
-    SW_SHOWNORMAL, WINDOWPLACEMENT, WM_NULL, WS_CAPTION, WS_CHILD, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE,
+    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_NULL, WS_CAPTION, WS_CHILD,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
 };
 
 use crate::core::geometry::{grown_frame, same_frame, Rect};
 use crate::core::monitor::MonitorRect;
-use crate::win32::dpi::{
-    enumerate_monitors, monitor_for_window, primary_monitor, rect_from_win32, rect_to_win32,
-};
+use crate::win32::dpi::{enumerate_monitors, monitor_for_window, primary_monitor, rect_from_win32};
 use crate::win32::elevation::is_elevated;
+use crate::win32::{lock_or_recover, OwnedHandle};
 
 /// Safety cap (in physical pixels) on `DWMWA_VISIBLE_FRAME_BORDER_THICKNESS`
 /// outward edge expansion so malformed drivers or exotic themes cannot push a
@@ -104,16 +101,14 @@ impl TransitionGuard {
     pub fn new(hwnd: HWND) -> Self {
         if !hwnd.0.is_null() {
             let raw = hwnd.0 as isize;
-            let should_disable = match transition_disable_counts().lock() {
-                Ok(mut counts) => {
-                    let entry = counts.entry(raw).or_insert(0);
-                    *entry += 1;
-                    *entry == 1
-                }
-                Err(_) => true,
-            };
-            if should_disable {
+            let mut counts = lock_or_recover(transition_disable_counts());
+            let entry = counts.entry(raw).or_insert(0);
+            *entry += 1;
+            if *entry == 1 {
                 let disable = BOOL(1);
+                // SAFETY: Holding `counts` across `DwmSetWindowAttribute` serializes
+                // 0->1 and 1->0 transitions so a concurrent drop can never re-enable
+                // transitions after a new guard incremented the count.
                 unsafe {
                     let _ = DwmSetWindowAttribute(
                         hwnd,
@@ -126,34 +121,28 @@ impl TransitionGuard {
         }
         Self { hwnd }
     }
-
-    /// Explicitly drops the guard, decrementing the per-HWND refcount and
-    /// restoring DWM transitions when the last guard for `hwnd` is released.
-    pub fn release(self) {}
 }
 
 impl Drop for TransitionGuard {
     fn drop(&mut self) {
         if !self.hwnd.0.is_null() {
             let raw = self.hwnd.0 as isize;
-            let should_enable = match transition_disable_counts().lock() {
-                Ok(mut counts) => {
-                    if let Some(count) = counts.get_mut(&raw) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            counts.remove(&raw);
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        true
-                    }
+            let mut counts = lock_or_recover(transition_disable_counts());
+            let should_enable = if let Some(count) = counts.get_mut(&raw) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    counts.remove(&raw);
+                    true
+                } else {
+                    false
                 }
-                Err(_) => true,
+            } else {
+                true
             };
             if should_enable && is_valid_window(self.hwnd) {
                 let enable = BOOL(0);
+                // SAFETY: Serialized under `counts` against concurrent `TransitionGuard::new`;
+                // `enable` is a valid stack `BOOL` matching `DWMWA_TRANSITIONS_FORCEDISABLED`.
                 unsafe {
                     let _ = DwmSetWindowAttribute(
                         self.hwnd,
@@ -167,20 +156,9 @@ impl Drop for TransitionGuard {
     }
 }
 
-struct OwnedHandle(HANDLE);
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() && !self.0 .0.is_null() {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
-    }
-}
-
 /// Returns the current foreground window if valid.
 pub fn foreground_window() -> Option<HWND> {
+    // SAFETY: `GetForegroundWindow` is a read-only Win32 query with no preconditions.
     let hwnd = unsafe { GetForegroundWindow() };
     if is_valid_window(hwnd) {
         Some(hwnd)
@@ -192,6 +170,7 @@ pub fn foreground_window() -> Option<HWND> {
 /// Returns `true` if `hwnd` is non-null and refers to an existing window.
 #[inline]
 pub fn is_valid_window(hwnd: HWND) -> bool {
+    // SAFETY: `IsWindow` safely validates any arbitrary `HWND`.
     !hwnd.0.is_null() && unsafe { IsWindow(hwnd).as_bool() }
 }
 
@@ -202,10 +181,13 @@ pub fn is_window_responsive(hwnd: HWND) -> bool {
     if !is_valid_window(hwnd) {
         return false;
     }
+    // SAFETY: `IsHungAppWindow` accepts any valid HWND.
     if unsafe { IsHungAppWindow(hwnd).as_bool() } {
         return false;
     }
     let mut result: usize = 0;
+    // SAFETY: `WM_NULL` with a 25 ms `SMTO_ABORTIFHUNG | SMTO_BLOCK` timeout is a
+    // standard non-mutating liveness probe; `result` is valid stack storage.
     let sent = unsafe {
         SendMessageTimeoutW(
             hwnd,
@@ -223,12 +205,14 @@ pub fn is_window_responsive(hwnd: HWND) -> bool {
 /// Returns `true` if `hwnd` is currently maximized (`IsZoomed`).
 #[inline]
 pub fn is_maximized(hwnd: HWND) -> bool {
+    // SAFETY: `IsZoomed` is called after `is_valid_window` confirms `hwnd` is non-null.
     is_valid_window(hwnd) && unsafe { IsZoomed(hwnd).as_bool() }
 }
 
 /// Returns `true` if `hwnd` is currently minimized (`IsIconic`).
 #[inline]
 pub fn is_minimized(hwnd: HWND) -> bool {
+    // SAFETY: `IsIconic` is called after `is_valid_window` confirms `hwnd` is non-null.
     is_valid_window(hwnd) && unsafe { IsIconic(hwnd).as_bool() }
 }
 
@@ -238,6 +222,7 @@ pub fn is_resizable(hwnd: HWND) -> bool {
     if !is_valid_window(hwnd) {
         return false;
     }
+    // SAFETY: `GetWindowLongW(hwnd, GWL_STYLE)` is a read-only window style query.
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
     (style & WS_THICKFRAME.0) != 0
 }
@@ -249,6 +234,7 @@ pub fn is_cloaked(hwnd: HWND) -> bool {
         return false;
     }
     let mut cloaked: u32 = 0;
+    // SAFETY: `cloaked` is a stack `u32` matching `DWMWA_CLOAKED`'s expected attribute size.
     let res = unsafe {
         DwmGetWindowAttribute(
             hwnd,
@@ -266,6 +252,7 @@ pub fn window_class_name(hwnd: HWND) -> String {
         return String::new();
     }
     let mut buf = [0u16; 256];
+    // SAFETY: `buf` is a writable UTF-16 stack buffer whose length is passed via slice.
     let len = unsafe { GetClassNameW(hwnd, &mut buf) };
     if len <= 0 {
         return String::new();
@@ -278,11 +265,13 @@ pub fn window_title(hwnd: HWND) -> String {
     if !is_valid_window(hwnd) {
         return String::new();
     }
+    // SAFETY: `GetWindowTextLengthW` is a read-only Win32 query on a valid HWND.
     let len = unsafe { GetWindowTextLengthW(hwnd) };
     if len <= 0 {
         return String::new();
     }
     let mut buf = vec![0u16; (len as usize) + 1];
+    // SAFETY: `buf` has capacity `len + 1` UTF-16 code units for `GetWindowTextW`.
     let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
     if copied <= 0 {
         return String::new();
@@ -302,6 +291,7 @@ pub fn is_foreground_elevated_inaccessible(hwnd: HWND) -> bool {
     }
 
     let mut pid: u32 = 0;
+    // SAFETY: `pid` is valid stack storage for `GetWindowThreadProcessId`.
     unsafe {
         let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
@@ -309,6 +299,7 @@ pub fn is_foreground_elevated_inaccessible(hwnd: HWND) -> bool {
         return false;
     }
 
+    // SAFETY: Opening a process with `PROCESS_QUERY_LIMITED_INFORMATION`; wrapped in `OwnedHandle`.
     let proc_handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
         Ok(h) => OwnedHandle(h),
         Err(e) => {
@@ -317,6 +308,7 @@ pub fn is_foreground_elevated_inaccessible(hwnd: HWND) -> bool {
     };
 
     let mut token_raw = HANDLE::default();
+    // SAFETY: `proc_handle.0` is a valid opened process handle; `token_raw` receives an owned token.
     if let Err(e) = unsafe { OpenProcessToken(proc_handle.0, TOKEN_QUERY, &mut token_raw) } {
         return e.code() == ERROR_ACCESS_DENIED.to_hresult();
     }
@@ -324,6 +316,7 @@ pub fn is_foreground_elevated_inaccessible(hwnd: HWND) -> bool {
 
     let mut elevation = TOKEN_ELEVATION::default();
     let mut returned_len: u32 = 0;
+    // SAFETY: `token.0` is an open queryable token handle and `elevation` matches `TokenElevation`.
     let ok = unsafe {
         GetTokenInformation(
             token.0,
@@ -343,6 +336,7 @@ pub fn raw_rect(hwnd: HWND) -> Option<Rect> {
         return None;
     }
     let mut rect = RECT::default();
+    // SAFETY: `rect` is valid stack storage for `GetWindowRect`.
     unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
     Some(rect_from_win32(rect))
 }
@@ -354,6 +348,7 @@ pub fn visible_rect(hwnd: HWND) -> Option<Rect> {
         return None;
     }
     let mut rect = RECT::default();
+    // SAFETY: `rect` is a stack `RECT` matching `DWMWA_EXTENDED_FRAME_BOUNDS`.
     let ok = unsafe {
         DwmGetWindowAttribute(
             hwnd,
@@ -403,6 +398,7 @@ pub fn visible_frame_border_thickness(hwnd: HWND) -> i32 {
         return 0;
     }
     let mut thickness: u32 = 0;
+    // SAFETY: `thickness` is a stack `u32` matching `DWMWA_VISIBLE_FRAME_BORDER_THICKNESS`.
     let res = unsafe {
         DwmGetWindowAttribute(
             hwnd,
@@ -535,15 +531,14 @@ fn spans_overlap(a_start: i32, a_end: i32, b_start: i32, b_end: i32) -> bool {
 /// [`restore_all_window_corners`] never clobber untouched windows.
 pub fn set_snapped_corners(hwnd: HWND, snapped: bool) -> bool {
     if !is_valid_window(hwnd) {
-        if let Ok(mut set) = squared_corners_set().lock() {
-            set.remove(&(hwnd.0 as isize));
-        }
+        lock_or_recover(squared_corners_set()).remove(&(hwnd.0 as isize));
         return false;
     }
 
     let raw = hwnd.0 as isize;
     if snapped {
         let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
+        // SAFETY: `pref` is a stack `DWM_WINDOW_CORNER_PREFERENCE` for `DWMWA_WINDOW_CORNER_PREFERENCE`.
         let res = unsafe {
             DwmSetWindowAttribute(
                 hwnd,
@@ -553,25 +548,22 @@ pub fn set_snapped_corners(hwnd: HWND, snapped: bool) -> bool {
             )
         };
         if res.is_ok() {
-            if let Ok(mut set) = squared_corners_set().lock() {
-                set.insert(raw);
-                if set.len() > 64 {
-                    set.retain(|&h| is_valid_window(HWND(h as *mut c_void)));
-                }
+            let mut set = lock_or_recover(squared_corners_set());
+            set.insert(raw);
+            if set.len() > 64 {
+                set.retain(|&h| is_valid_window(HWND(h as *mut c_void)));
             }
             true
         } else {
             false
         }
     } else {
-        let was_tracked = squared_corners_set()
-            .lock()
-            .map(|mut set| set.remove(&raw))
-            .unwrap_or(false);
+        let was_tracked = lock_or_recover(squared_corners_set()).remove(&raw);
         if !was_tracked {
             return false;
         }
         let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DEFAULT;
+        // SAFETY: `pref` is a stack `DWM_WINDOW_CORNER_PREFERENCE` restoring default corners.
         unsafe {
             DwmSetWindowAttribute(
                 hwnd,
@@ -593,14 +585,12 @@ pub fn restore_window_corners(hwnd: HWND) {
 /// Restores default Windows 11 rounded corners on all windows whose corners
 /// were squared by `wws` (called on clean shutdown).
 pub fn restore_all_window_corners() {
-    let tracked: Vec<isize> = squared_corners_set()
-        .lock()
-        .map(|mut set| set.drain().collect())
-        .unwrap_or_default();
+    let tracked: Vec<isize> = lock_or_recover(squared_corners_set()).drain().collect();
     let pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DEFAULT;
     for raw in tracked {
         let hwnd = HWND(raw as *mut c_void);
         if is_valid_window(hwnd) {
+            // SAFETY: `pref` is valid stack storage for `DWMWA_WINDOW_CORNER_PREFERENCE`.
             unsafe {
                 let _ = DwmSetWindowAttribute(
                     hwnd,
@@ -625,6 +615,43 @@ pub fn compensate_for_insets(target_visible: Rect, insets: FrameInsets) -> Rect 
     }
 }
 
+/// Pure fullscreen geometry check: returns `true` when `vis` covers full
+/// `mon.bounds` and either lacks full `WS_CAPTION` (standard borderless
+/// fullscreen) or covers a monitor with a visible taskbar (`work_area` inset
+/// from `bounds` by >= 16 px, catching fullscreen-exit transition states where
+/// `WS_CAPTION` is restored before `SetWindowPos` shrinks off the taskbar).
+#[inline]
+pub(crate) fn is_fullscreen_bounds(vis: Rect, mon: MonitorRect, has_caption: bool) -> bool {
+    if !covers_rect(vis, mon.bounds) {
+        return false;
+    }
+    if !has_caption {
+        return true;
+    }
+    let taskbar_h = mon.bounds.height - mon.work_area.height;
+    let taskbar_w = mon.bounds.width - mon.work_area.width;
+    taskbar_h >= 16 || taskbar_w >= 16
+}
+
+/// Returns `true` if `hwnd` appears to be a fullscreen window (either borderless
+/// fullscreen without full `WS_CAPTION`, or covering full monitor bounds across
+/// a visible taskbar during a fullscreen enter/exit transition).
+pub(crate) fn is_borderless_fullscreen(hwnd: HWND) -> bool {
+    if !is_valid_window(hwnd) {
+        return false;
+    }
+    // SAFETY: `GetWindowLongW(hwnd, GWL_STYLE)` is a read-only style query.
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+    let Some(vis) = visible_rect(hwnd) else {
+        return false;
+    };
+    let Some(mon) = monitor_for_window(hwnd) else {
+        return false;
+    };
+    is_fullscreen_bounds(vis, mon, has_caption)
+}
+
 /// Returns `true` if `hwnd` is a normal top-level application window eligible
 /// for keyboard or mouse snapping.
 ///
@@ -639,13 +666,16 @@ pub fn is_snappable(hwnd: HWND) -> bool {
     if !is_valid_window(hwnd) {
         return false;
     }
+    // SAFETY: `IsWindowVisible` and `IsIconic` are read-only Win32 window queries.
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return false;
         }
     }
 
+    // SAFETY: `GetWindowLongW` is a read-only Win32 style query on a valid HWND.
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    // SAFETY: `GetWindowLongW` is a read-only Win32 extended-style query on a valid HWND.
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
 
     if (style & WS_CHILD.0) != 0 {
@@ -656,6 +686,7 @@ pub fn is_snappable(hwnd: HWND) -> bool {
     }
 
     // Skip owned popups/dialogs unless explicitly marked WS_EX_APPWINDOW.
+    // SAFETY: `GetWindow(hwnd, GW_OWNER)` is a read-only Win32 hierarchy query.
     let owner = unsafe { GetWindow(hwnd, GW_OWNER) }.ok();
     let has_owner = owner.is_some_and(|h| !h.0.is_null());
     if has_owner && (ex_style & WS_EX_APPWINDOW.0) == 0 {
@@ -706,12 +737,25 @@ fn covers_rect(window: Rect, bounds: Rect) -> bool {
         && (window.y + window.height) >= (bounds.y + bounds.height)
 }
 
-/// Converts a screen-coordinate rectangle into `WINDOWPLACEMENT::rcNormalPosition`
-/// workspace coordinates (offset by the primary monitor's work-area origin).
-fn screen_to_workspace_rect(screen: Rect) -> RECT {
-    let (ox, oy) = primary_monitor()
+fn primary_work_origin(monitors: Option<&[MonitorRect]>) -> (i32, i32) {
+    if let Some(mons) = monitors {
+        if let Some(primary) = mons.iter().find(|m| m.primary) {
+            return (primary.work_area.x, primary.work_area.y);
+        }
+    }
+    primary_monitor()
         .map(|m| (m.work_area.x, m.work_area.y))
-        .unwrap_or((0, 0));
+        .unwrap_or((0, 0))
+}
+
+/// Converts a screen-coordinate rectangle into `WINDOWPLACEMENT::rcNormalPosition`
+/// workspace coordinates (offset by the primary monitor's work-area origin),
+/// reusing an already-enumerated monitor slice when available.
+pub(crate) fn screen_to_workspace_rect_with_monitors(
+    screen: Rect,
+    monitors: Option<&[MonitorRect]>,
+) -> RECT {
+    let (ox, oy) = primary_work_origin(monitors);
     RECT {
         left: screen.x - ox,
         top: screen.y - oy,
@@ -720,12 +764,16 @@ fn screen_to_workspace_rect(screen: Rect) -> RECT {
     }
 }
 
+/// Converts a screen-coordinate rectangle into `WINDOWPLACEMENT::rcNormalPosition`
+/// workspace coordinates (offset by the primary monitor's work-area origin).
+pub(crate) fn screen_to_workspace_rect(screen: Rect) -> RECT {
+    screen_to_workspace_rect_with_monitors(screen, None)
+}
+
 /// Converts a `WINDOWPLACEMENT::rcNormalPosition` workspace-coordinate rectangle
 /// back into screen coordinates.
 fn workspace_to_screen_rect(ws: RECT) -> Rect {
-    let (ox, oy) = primary_monitor()
-        .map(|m| (m.work_area.x, m.work_area.y))
-        .unwrap_or((0, 0));
+    let (ox, oy) = primary_work_origin(None);
     Rect {
         x: ws.left + ox,
         y: ws.top + oy,
@@ -747,6 +795,7 @@ pub fn normal_rect(hwnd: HWND) -> Option<Rect> {
         length: size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
     };
+    // SAFETY: `wp.length` is set to `size_of::<WINDOWPLACEMENT>()` on valid stack storage.
     unsafe { GetWindowPlacement(hwnd, &mut wp) }.ok()?;
     let raw = workspace_to_screen_rect(wp.rcNormalPosition);
     if raw.width <= 0 || raw.height <= 0 {
@@ -759,7 +808,12 @@ pub fn normal_rect(hwnd: HWND) -> Option<Rect> {
     let vis_w = raw.width - insets.left - insets.right;
     let vis_h = raw.height - insets.top - insets.bottom;
     if vis_w > 0 && vis_h > 0 {
-        Some(Rect::new(raw.x + insets.left, raw.y + insets.top, vis_w, vis_h))
+        Some(Rect::new(
+            raw.x + insets.left,
+            raw.y + insets.top,
+            vis_w,
+            vis_h,
+        ))
     } else {
         Some(raw)
     }
@@ -811,8 +865,9 @@ fn sync_maximized_normal_rect_with_insets(
     floating_visible: Rect,
     monitor_work_area: Rect,
     insets: FrameInsets,
+    monitors: Option<&[MonitorRect]>,
 ) -> bool {
-    if !is_valid_window(hwnd) || !is_maximized(hwnd) {
+    if !is_valid_window(hwnd) || !is_maximized(hwnd) || is_borderless_fullscreen(hwnd) {
         return false;
     }
     if floating_visible.width <= 0 || floating_visible.height <= 0 {
@@ -821,12 +876,13 @@ fn sync_maximized_normal_rect_with_insets(
 
     let target_vis = resolve_maximized_normal_rect(floating_visible, monitor_work_area);
     let target_raw = compensate_for_insets(target_vis, insets);
-    let target_ws = screen_to_workspace_rect(target_raw);
+    let target_ws = screen_to_workspace_rect_with_monitors(target_raw, monitors);
 
     let mut wp = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
     };
+    // SAFETY: `wp.length` matches `size_of::<WINDOWPLACEMENT>()` on stack storage.
     if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_err() {
         return false;
     }
@@ -843,6 +899,7 @@ fn sync_maximized_normal_rect_with_insets(
     let _guard = TransitionGuard::new(hwnd);
     wp.rcNormalPosition = target_ws;
     wp.showCmd = SW_SHOWMAXIMIZED.0 as u32;
+    // SAFETY: `wp` was retrieved via `GetWindowPlacement` and updated with valid coordinates.
     unsafe { SetWindowPlacement(hwnd, &wp) }.is_ok()
 }
 
@@ -860,7 +917,32 @@ pub fn sync_maximized_normal_rect(
     }
     let mut insets = frame_insets(hwnd);
     insets.top = 0;
-    sync_maximized_normal_rect_with_insets(hwnd, floating_visible, monitor_work_area, insets)
+    sync_maximized_normal_rect_with_insets(hwnd, floating_visible, monitor_work_area, insets, None)
+}
+
+/// Non-blocking variant of [`set_window_visible_rect`] using `SWP_ASYNCWINDOWPOS`
+/// so reverting a small frame slip on another thread's window can never stall
+/// the caller (e.g. the drag tracker shutdown path) if the target hangs.
+pub(crate) fn set_window_visible_rect_async(hwnd: HWND, target_visible: Rect) -> bool {
+    if !is_valid_window(hwnd) {
+        return false;
+    }
+    let insets = frame_insets(hwnd);
+    let raw = compensate_for_insets(target_visible, insets);
+    // SAFETY: `SetWindowPos` with `SWP_ASYNCWINDOWPOS` posts the geometry update
+    // to the owning thread asynchronously without blocking the calling thread.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND::default(),
+            raw.x,
+            raw.y,
+            raw.width,
+            raw.height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        )
+        .is_ok()
+    }
 }
 
 /// Moves and resizes a restored (non-maximized) window so its visible DWM
@@ -873,6 +955,7 @@ pub fn set_window_visible_rect(hwnd: HWND, target_visible: Rect) -> Result<Rect,
     restore_window_corners(hwnd);
     let insets = frame_insets(hwnd);
     let raw = compensate_for_insets(target_visible, insets);
+    // SAFETY: `SetWindowPos` repositions a validated HWND using documented flags.
     unsafe {
         SetWindowPos(
             hwnd,
@@ -930,168 +1013,141 @@ pub fn place_window_with_monitors(
     )
 }
 
-/// Places `hwnd` cleanly at `target_visible` on the monitor whose work area is
-/// `monitor_work_area`, optionally maximizing it for `FULL`.
-///
-/// When `maximize` is `true` and `restore_normal_rect` is `Some(floating)`,
-/// restores `WINDOWPLACEMENT::rcNormalPosition` to `floating` so unmaximizing
-/// (via drag-down, Restore button, double-click, or app restart) returns to the
-/// window's pre-snap floating size instead of an intermediate snapped half/quarter.
-///
-/// Handles:
-/// - Suppressing native DWM maximize/restore transitions via [`TransitionGuard`].
-/// - Unmaximizing via `SetWindowPlacement` (updating `rcNormalPosition` first
-///   so the old floating rectangle never flashes) + `ShowWindow(SW_RESTORE)`.
-/// - Invisible border inset compensation (`DWMWA_EXTENDED_FRAME_BOUNDS`).
-/// - Windows 11 1 px translucent outer border bleed compensation
-///   (`DWMWA_VISIBLE_FRAME_BORDER_THICKNESS`) on outer monitor edges, taskbar
-///   edges, and intra-monitor seams (never crossing shared inter-monitor edges).
-/// - Flush square corners on snapped halves/quarters (`DWMWCP_DONOTROUND`,
-///   restored on maximize/untile/shutdown; graceful no-op if unsupported).
-/// - Mixed-DPI monitor crossings via two-pass exact verification (`tolerance = 0`).
-/// - Minimum-size clamping via `core::geometry::grown_frame`.
-/// - Maximizing on the destination monitor when `maximize` is `true`.
-pub fn place_window_with_restore(
+fn place_maximized(
     hwnd: HWND,
-    target_visible: Rect,
     monitor_work_area: Rect,
     monitors: &[MonitorRect],
-    maximize: bool,
+    was_maximized: bool,
+    was_minimized: bool,
     restore_normal_rect: Option<Rect>,
 ) -> Result<PlacementResult, String> {
-    if !is_valid_window(hwnd) {
-        return Err("window handle is invalid".to_string());
-    }
+    restore_window_corners(hwnd);
 
-    let _transition_guard = TransitionGuard::new(hwnd);
+    let restored_insets = if was_maximized || was_minimized {
+        let mut i = frame_insets(hwnd);
+        i.top = 0;
+        i
+    } else {
+        frame_insets(hwnd)
+    };
 
-    let was_maximized = is_maximized(hwnd);
-    let was_minimized = is_minimized(hwnd);
+    let on_target_monitor =
+        monitor_for_window(hwnd).is_some_and(|m| m.work_area == monitor_work_area);
 
-    // Maximize path: preserve `rcNormalPosition` so unmaximizing later returns
-    // to the window's true floating size rather than a snapped half/quarter or
-    // work-area-sized non-maximized rect.
-    if maximize {
-        restore_window_corners(hwnd);
-
-        let restored_insets = if was_maximized || was_minimized {
-            let mut i = frame_insets(hwnd);
-            i.top = 0;
-            i
-        } else {
-            frame_insets(hwnd)
-        };
-
-        let on_target_monitor =
-            monitor_for_window(hwnd).is_some_and(|m| m.work_area == monitor_work_area);
-
-        if was_maximized && !was_minimized && on_target_monitor {
-            if let Some(floating) = restore_normal_rect {
-                let _ = sync_maximized_normal_rect_with_insets(
-                    hwnd,
-                    floating,
-                    monitor_work_area,
-                    restored_insets,
-                );
-            }
-            let cur = visible_rect(hwnd).unwrap_or(monitor_work_area);
-            return Ok(PlacementResult {
-                visible_rect: cur,
-                maximized: true,
-                min_size_clamped: false,
-            });
-        }
-
-        if !on_target_monitor || was_maximized || was_minimized {
-            // If maximized or minimized on another monitor, keep its normal floating size
-            // (preferring `restore_normal_rect`, clamped to the target monitor work area)
-            // while relocating onto the target monitor.
-            let mut wp = WINDOWPLACEMENT {
-                length: size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
-            };
-            let current_raw = raw_rect(hwnd);
-            if was_maximized || was_minimized {
-                if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
-                    let target_float = if let Some(floating) = restore_normal_rect {
-                        let vis = resolve_maximized_normal_rect(floating, monitor_work_area);
-                        compensate_for_insets(vis, restored_insets)
-                    } else {
-                        let norm_w = (wp.rcNormalPosition.right - wp.rcNormalPosition.left).max(200);
-                        let norm_h = (wp.rcNormalPosition.bottom - wp.rcNormalPosition.top).max(150);
-                        let clamped_w = norm_w.min(monitor_work_area.width.max(1));
-                        let clamped_h = norm_h.min(monitor_work_area.height.max(1));
-                        Rect::new(
-                            monitor_work_area.x + (monitor_work_area.width - clamped_w) / 2,
-                            monitor_work_area.y + (monitor_work_area.height - clamped_h) / 2,
-                            clamped_w,
-                            clamped_h,
-                        )
-                    };
-                    wp.rcNormalPosition = screen_to_workspace_rect(target_float);
-                    wp.showCmd = SW_SHOWNORMAL.0 as u32;
-                    let _ = unsafe { SetWindowPlacement(hwnd, &wp) };
-                }
-                if is_maximized(hwnd) || is_minimized(hwnd) {
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                    }
-                }
-            } else if !on_target_monitor {
-                // Non-maximized window on a different monitor: move it onto the target monitor
-                // preserving its floating size (preferring `restore_normal_rect` over a snapped
-                // half/quarter size, clamped only if larger than the target work area).
-                let preferred_raw = restore_normal_rect.map(|floating| {
-                    let vis = resolve_maximized_normal_rect(floating, monitor_work_area);
-                    compensate_for_insets(vis, restored_insets)
-                });
-                let (cur_w, cur_h) = preferred_raw
-                    .or(current_raw)
-                    .map(|r| (r.width, r.height))
-                    .unwrap_or((monitor_work_area.width / 2, monitor_work_area.height / 2));
-                let fits = preferred_raw.is_none()
-                    && cur_w <= monitor_work_area.width
-                    && cur_h <= monitor_work_area.height;
-                let dest_w = cur_w.min(monitor_work_area.width.max(1));
-                let dest_h = cur_h.min(monitor_work_area.height.max(1));
-                let dest_x = monitor_work_area.x + (monitor_work_area.width - dest_w) / 2;
-                let dest_y = monitor_work_area.y + (monitor_work_area.height - dest_h) / 2;
-                let flags = if fits {
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE
-                } else {
-                    SWP_NOZORDER | SWP_NOACTIVATE
-                };
-                unsafe {
-                    SetWindowPos(hwnd, HWND::default(), dest_x, dest_y, dest_w, dest_h, flags)
-                        .map_err(|e| format!("SetWindowPos (move before maximize) failed: {e}"))?;
-                }
-            }
-        }
-
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
-        }
+    if was_maximized && !was_minimized && on_target_monitor {
         if let Some(floating) = restore_normal_rect {
             let _ = sync_maximized_normal_rect_with_insets(
                 hwnd,
                 floating,
                 monitor_work_area,
                 restored_insets,
+                Some(monitors),
             );
         }
-        let final_vis = visible_rect(hwnd).unwrap_or(monitor_work_area);
+        let cur = visible_rect(hwnd).unwrap_or(monitor_work_area);
         return Ok(PlacementResult {
-            visible_rect: final_vis,
-            maximized: is_maximized(hwnd),
+            visible_rect: cur,
+            maximized: true,
             min_size_clamped: false,
         });
     }
 
-    // For snapped halves/quarters, push Windows 11's 1px translucent outer
-    // DWM border off outer screen edges, behind the taskbar, and across
-    // interior seams so solid app pixels sit 0px flush with zero wallpaper bleed.
-    let visible_border = visible_frame_border_thickness(hwnd);
-    let desired_visible =
+    if !on_target_monitor || was_maximized || was_minimized {
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let current_raw = raw_rect(hwnd);
+        if was_maximized || was_minimized {
+            // SAFETY: `wp.length` matches `size_of::<WINDOWPLACEMENT>()`.
+            if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
+                let target_float = if let Some(floating) = restore_normal_rect {
+                    let vis = resolve_maximized_normal_rect(floating, monitor_work_area);
+                    compensate_for_insets(vis, restored_insets)
+                } else {
+                    let norm_w = (wp.rcNormalPosition.right - wp.rcNormalPosition.left).max(200);
+                    let norm_h = (wp.rcNormalPosition.bottom - wp.rcNormalPosition.top).max(150);
+                    let clamped_w = norm_w.min(monitor_work_area.width.max(1));
+                    let clamped_h = norm_h.min(monitor_work_area.height.max(1));
+                    Rect::new(
+                        monitor_work_area.x + (monitor_work_area.width - clamped_w) / 2,
+                        monitor_work_area.y + (monitor_work_area.height - clamped_h) / 2,
+                        clamped_w,
+                        clamped_h,
+                    )
+                };
+                wp.rcNormalPosition =
+                    screen_to_workspace_rect_with_monitors(target_float, Some(monitors));
+                wp.showCmd = SW_SHOWNORMAL.0 as u32;
+                // SAFETY: `wp` is valid placement data for `hwnd`.
+                let _ = unsafe { SetWindowPlacement(hwnd, &wp) };
+            }
+            if is_maximized(hwnd) || is_minimized(hwnd) {
+                // SAFETY: `ShowWindow(hwnd, SW_RESTORE)` is safe on a validated HWND.
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+            }
+        } else if !on_target_monitor {
+            let preferred_raw = restore_normal_rect.map(|floating| {
+                let vis = resolve_maximized_normal_rect(floating, monitor_work_area);
+                compensate_for_insets(vis, restored_insets)
+            });
+            let (cur_w, cur_h) = preferred_raw
+                .or(current_raw)
+                .map(|r| (r.width, r.height))
+                .unwrap_or((monitor_work_area.width / 2, monitor_work_area.height / 2));
+            let fits = preferred_raw.is_none()
+                && cur_w <= monitor_work_area.width
+                && cur_h <= monitor_work_area.height;
+            let dest_w = cur_w.min(monitor_work_area.width.max(1));
+            let dest_h = cur_h.min(monitor_work_area.height.max(1));
+            let dest_x = monitor_work_area.x + (monitor_work_area.width - dest_w) / 2;
+            let dest_y = monitor_work_area.y + (monitor_work_area.height - dest_h) / 2;
+            let flags = if fits {
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE
+            } else {
+                SWP_NOZORDER | SWP_NOACTIVATE
+            };
+            // SAFETY: Moves `hwnd` onto destination monitor prior to maximizing.
+            unsafe {
+                SetWindowPos(hwnd, HWND::default(), dest_x, dest_y, dest_w, dest_h, flags)
+                    .map_err(|e| format!("SetWindowPos (move before maximize) failed: {e}"))?;
+            }
+        }
+    }
+
+    // SAFETY: Maximizes the validated window on its target monitor.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+    }
+    if let Some(floating) = restore_normal_rect {
+        let _ = sync_maximized_normal_rect_with_insets(
+            hwnd,
+            floating,
+            monitor_work_area,
+            restored_insets,
+            Some(monitors),
+        );
+    }
+    let final_vis = visible_rect(hwnd).unwrap_or(monitor_work_area);
+    Ok(PlacementResult {
+        visible_rect: final_vis,
+        maximized: is_maximized(hwnd),
+        min_size_clamped: false,
+    })
+}
+
+fn place_snapped(
+    hwnd: HWND,
+    target_visible: Rect,
+    monitor_work_area: Rect,
+    monitors: &[MonitorRect],
+    was_maximized: bool,
+    was_minimized: bool,
+) -> Result<PlacementResult, String> {
+    let mut visible_border = visible_frame_border_thickness(hwnd);
+    let mut desired_visible =
         flush_border_adjusted_rect(target_visible, monitor_work_area, monitors, visible_border);
 
     // Unmaximize / unminimize cleanly without flashing the old floating rect.
@@ -1100,10 +1156,8 @@ pub fn place_window_with_restore(
             length: size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
         };
+        // SAFETY: `wp.length` matches `size_of::<WINDOWPLACEMENT>()`.
         if unsafe { GetWindowPlacement(hwnd, &mut wp) }.is_ok() {
-            // Maximized windows hang ~8 px off the top edge as well, whereas
-            // restored frames have top inset 0; zero top so rcNormalPosition
-            // matches the restored top edge immediately.
             let mut est_insets = if was_minimized {
                 FrameInsets::default()
             } else {
@@ -1113,35 +1167,34 @@ pub fn place_window_with_restore(
                 est_insets.top = 0;
             }
             let est_raw = compensate_for_insets(desired_visible, est_insets);
-            wp.rcNormalPosition = screen_to_workspace_rect(est_raw);
+            wp.rcNormalPosition = screen_to_workspace_rect_with_monitors(est_raw, Some(monitors));
             wp.showCmd = SW_SHOWNORMAL.0 as u32;
+            // SAFETY: `wp` contains valid placement data for `hwnd`.
             let _ = unsafe { SetWindowPlacement(hwnd, &wp) };
         }
         if is_maximized(hwnd) || is_minimized(hwnd) {
+            // SAFETY: `ShowWindow(hwnd, SW_RESTORE)` restores the window out of max/min state.
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
         }
+        // Re-query border thickness only after unmaximize/unminimize since
+        // maximized/minimized windows can report different border metrics until restored.
+        visible_border = visible_frame_border_thickness(hwnd);
+        desired_visible =
+            flush_border_adjusted_rect(target_visible, monitor_work_area, monitors, visible_border);
     }
 
     // Square corners on snapped halves/quarters to match native Win11 Snap and
     // eliminate triangular corner wallpaper gaps. Track whether we newly applied
     // it so we can roll back cleanly if SetWindowPos fails.
-    let was_squared_before = squared_corners_set()
-        .lock()
-        .map(|set| set.contains(&(hwnd.0 as isize)))
-        .unwrap_or(false);
+    let was_squared_before = lock_or_recover(squared_corners_set()).contains(&(hwnd.0 as isize));
     let newly_squared = !was_squared_before && set_snapped_corners(hwnd, true);
-
-    // Re-query border thickness after restore (maximized/minimized windows may
-    // report different border metrics until restored) and recompute desired rect.
-    let visible_border = visible_frame_border_thickness(hwnd);
-    let desired_visible =
-        flush_border_adjusted_rect(target_visible, monitor_work_area, monitors, visible_border);
 
     // Pass 1: apply compensated target rect.
     let insets1 = frame_insets(hwnd);
     let raw1 = compensate_for_insets(desired_visible, insets1);
+    // SAFETY: Positions a validated top-level window using documented `SetWindowPos` flags.
     let pass1 = unsafe {
         SetWindowPos(
             hwnd,
@@ -1174,6 +1227,7 @@ pub fn place_window_with_restore(
         || !same_frame(actual_vis, desired_visible2, 0)
     {
         let raw2 = compensate_for_insets(desired_visible2, insets2);
+        // SAFETY: Re-applies compensated bounds after DPI/inset change on a validated HWND.
         let _ = unsafe {
             SetWindowPos(
                 hwnd,
@@ -1196,15 +1250,12 @@ pub fn place_window_with_restore(
     {
         min_size_clamped = true;
         if let Some(grown) = grown_frame(target_visible, monitor_work_area, actual_vis.size()) {
-            let grown_flush = flush_border_adjusted_rect(
-                grown,
-                monitor_work_area,
-                monitors,
-                visible_border2,
-            );
+            let grown_flush =
+                flush_border_adjusted_rect(grown, monitor_work_area, monitors, visible_border2);
             if !same_frame(actual_vis, grown_flush, 1) {
                 let insets3 = frame_insets(hwnd);
                 let raw3 = compensate_for_insets(grown_flush, insets3);
+                // SAFETY: Repositions a min-size-clamped window flush to its target edges.
                 let _ = unsafe {
                     SetWindowPos(
                         hwnd,
@@ -1228,9 +1279,48 @@ pub fn place_window_with_restore(
     })
 }
 
-/// Convenience helper for converting a `RECT` directly if callers work with raw Win32 rects.
-pub fn rect_as_win32(r: Rect) -> RECT {
-    rect_to_win32(r)
+/// Places `hwnd` cleanly at `target_visible` on the monitor whose work area is
+/// `monitor_work_area`, optionally maximizing it for `FULL`.
+///
+/// When `maximize` is `true` and `restore_normal_rect` is `Some(floating)`,
+/// restores `WINDOWPLACEMENT::rcNormalPosition` to `floating` so unmaximizing
+/// (via drag-down, Restore button, double-click, or app restart) returns to the
+/// window's pre-snap floating size instead of an intermediate snapped half/quarter.
+pub fn place_window_with_restore(
+    hwnd: HWND,
+    target_visible: Rect,
+    monitor_work_area: Rect,
+    monitors: &[MonitorRect],
+    maximize: bool,
+    restore_normal_rect: Option<Rect>,
+) -> Result<PlacementResult, String> {
+    if !is_valid_window(hwnd) {
+        return Err("window handle is invalid".to_string());
+    }
+
+    let _transition_guard = TransitionGuard::new(hwnd);
+    let was_maximized = is_maximized(hwnd);
+    let was_minimized = is_minimized(hwnd);
+
+    if maximize {
+        place_maximized(
+            hwnd,
+            monitor_work_area,
+            monitors,
+            was_maximized,
+            was_minimized,
+            restore_normal_rect,
+        )
+    } else {
+        place_snapped(
+            hwnd,
+            target_visible,
+            monitor_work_area,
+            monitors,
+            was_maximized,
+            was_minimized,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1408,13 +1498,13 @@ mod tests {
                     transition_disable_counts().lock().unwrap().get(&fake_raw),
                     Some(&2)
                 );
-                g2.release();
+                drop(g2);
             }
             assert_eq!(
                 transition_disable_counts().lock().unwrap().get(&fake_raw),
                 Some(&1)
             );
-            g1.release();
+            drop(g1);
         }
         assert!(!transition_disable_counts()
             .lock()
@@ -1450,5 +1540,54 @@ mod tests {
             resolve_maximized_normal_rect(square, small),
             Rect::new(-1280 + (1280 - 900) / 2, 0, 900, 720)
         );
+    }
+
+    #[test]
+    fn fullscreen_bounds_catches_borderless_and_taskbar_covering_transitions_only() {
+        let standard_mon = MonitorRect {
+            id: 1,
+            bounds: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1032),
+            scale_dpi: 96,
+            primary: true,
+        };
+        let autohide_mon = MonitorRect {
+            id: 2,
+            bounds: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1078),
+            scale_dpi: 96,
+            primary: true,
+        };
+
+        // Maximized on standard monitor (stops at taskbar): NOT fullscreen.
+        assert!(!is_fullscreen_bounds(
+            Rect::new(0, 0, 1920, 1032),
+            standard_mon,
+            true
+        ));
+        // Snapped with 1 px Win11 flush-border expansion: NOT fullscreen.
+        assert!(!is_fullscreen_bounds(
+            Rect::new(-1, -1, 1922, 1034),
+            standard_mon,
+            true
+        ));
+        // Fullscreen covering taskbar even when WS_CAPTION was just restored: fullscreen.
+        assert!(is_fullscreen_bounds(
+            Rect::new(0, 0, 1920, 1080),
+            standard_mon,
+            true
+        ));
+        // Borderless fullscreen on auto-hide taskbar monitor: fullscreen.
+        assert!(is_fullscreen_bounds(
+            Rect::new(0, 0, 1920, 1080),
+            autohide_mon,
+            false
+        ));
+        // Normal maximized window on auto-hide taskbar monitor (with caption): NOT fullscreen.
+        assert!(!is_fullscreen_bounds(
+            Rect::new(0, 0, 1920, 1080),
+            autohide_mon,
+            true
+        ));
     }
 }

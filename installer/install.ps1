@@ -709,6 +709,7 @@ $previousTaskXml = ""
 $taskOverwritten = $false
 $previousLaunchExe = ""
 $stoppedExistingDaemon = $false
+$launchAttempted = $false
 $stagedBackups = @()
 $downloadedStageDir = ""
 $scriptExitCode = 0
@@ -1029,6 +1030,7 @@ try {
 
     # 9. Launch zero-console wwsw.exe right away (unless -NoStart) and verify it stays running
     if ($shouldStart) {
+        $launchAttempted = $true
         Send-InstallProgress -Percent 90 -Status "Starting Windows Window Snapping..." -Detail "Launching background service and verifying health"
         if ($taskRegistered) {
             Write-Host "[wws-install] Starting via scheduled task '$taskName'..."
@@ -1047,8 +1049,11 @@ try {
             Start-Process -FilePath $launchExe -ArgumentList $runArgs -WindowStyle Hidden
         }
 
+        # Allow up to 15 s for first-run Windows Defender real-time scanning of freshly
+        # compiled unsigned binaries + Task Scheduler startup; fast launches still
+        # verify in ~500 ms.
         $verified = $false
-        $verifyDeadline = (Get-Date).AddMilliseconds(3500)
+        $verifyDeadline = (Get-Date).AddMilliseconds(15000)
         while ((Get-Date) -lt $verifyDeadline) {
             $statusRes = Invoke-NativeQuiet -FilePath $installedExe -Arguments @("status")
             if ($statusRes.ExitCode -eq 0 -and $statusRes.Output -match 'running instances\s*:\s*[1-9]') {
@@ -1060,7 +1065,7 @@ try {
                     break
                 }
             }
-            Start-Sleep -Milliseconds 150
+            Start-Sleep -Milliseconds 250
         }
         if (-not $verified) {
             throw "WindowsWindowSnapping daemon did not stay running after launch. Run '$installedExe status' to diagnose."
@@ -1111,14 +1116,27 @@ catch {
     Write-Host "[wws-install] ERROR: $errMsg" -ForegroundColor Red
 
     # Roll back staged binaries if update failed before reaching commit point
-    # (retain any backup whose restore copy failed so manual recovery remains possible).
+    # (stop any late-starting daemon first so locked executables can actually be
+    # restored, and retain any backup whose restore copy failed for manual recovery).
     if ($stagedBackups.Count -gt 0) {
+        if ($launchAttempted -and @(Get-SessionWwsProcesses).Count -gt 0) {
+            Send-ControlWindowClose
+            $stopDeadline = (Get-Date).AddMilliseconds(2000)
+            while ((Get-Date) -lt $stopDeadline -and @(Get-SessionWwsProcesses).Count -gt 0) {
+                Start-Sleep -Milliseconds 150
+            }
+            $lateRunning = @(Get-SessionWwsProcesses)
+            if ($lateRunning.Count -gt 0) {
+                $lateRunning | Stop-Process -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Milliseconds 300
+            }
+        }
         Write-Warning "Rolling back previous binaries..."
         foreach ($b in $stagedBackups) {
             if (Test-Path -LiteralPath $b.Backup) {
                 $restoredOk = $false
                 try {
-                    Copy-Item -LiteralPath $b.Backup -Destination $b.Target -Force
+                    Copy-FileWithRetry -Source $b.Backup -Destination $b.Target
                     $restoredOk = $true
                 }
                 catch { }

@@ -369,10 +369,8 @@ pub fn restore_rect_under_cursor(
     untiled_rect: Rect,
     grab_offset: Option<(i32, i32)>,
 ) -> Rect {
-    let (grab_x, grab_y) = grab_offset.unwrap_or((
-        cursor.0 - current_rect.x,
-        cursor.1 - current_rect.y,
-    ));
+    let (grab_x, grab_y) =
+        grab_offset.unwrap_or((cursor.0 - current_rect.x, cursor.1 - current_rect.y));
 
     let cur_w = current_rect.width.max(1) as f64;
     let ratio_x = (grab_x as f64 / cur_w).clamp(0.0, 1.0);

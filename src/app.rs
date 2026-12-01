@@ -12,18 +12,19 @@
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::ffi::c_void;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND,
-    LPARAM, LRESULT, WPARAM,
+    GetLastError, BOOL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_LOGOFF_EVENT,
@@ -38,23 +39,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_QUIT, WNDCLASSW, WS_OVERLAPPED,
 };
 
-use crate::animator::{
-    os_animations_enabled, AnimationConfig, Animator, DEFAULT_BASE_DURATION_MS,
-};
+use crate::animator::reveal::restore_all_concealed_windows_nonblocking;
+use crate::animator::{os_animations_enabled, AnimationConfig, Animator, DEFAULT_BASE_DURATION_MS};
 use crate::core::engine::{rectangle, step, Direction, Layout, FULL};
 use crate::core::geometry::{same_frame, Rect, DEFAULT_TOLERANCE};
 use crate::core::monitor::{find_neighbor, MonitorRect};
 use crate::core::trace::Tracer;
 use crate::mouse::{
-    hwnd_from_raw, hwnd_to_raw, MouseConfig, MouseController, MouseEvent, MouseSnapRequest,
+    hwnd_from_raw, hwnd_to_raw, MouseConfig, MouseController, MouseEvent, MouseSnapHandler,
+    MouseSnapRequest,
 };
 use crate::win32::{
-    default_backup_path, enable_per_monitor_dpi_v2, enumerate_monitors, foreground_window,
-    has_saved_backup, install_logon_task, is_elevated, is_foreground_elevated_inaccessible,
-    is_logon_task_installed, is_maximized, is_resizable, is_snappable, is_valid_window,
-    monitor_index_for_window, normal_rect, place_window_with_restore, read_current_snap_settings,
-    restore_all_window_corners, restore_saved_settings, restore_window_corners,
-    uninstall_logon_task, visible_rect, window_class_name, ElevatedSnapPassthrough, KeyboardHook,
+    catch_ffi_unwind, default_backup_path, enable_per_monitor_dpi_v2, enumerate_monitors,
+    foreground_window, has_saved_backup, install_logon_task, is_elevated,
+    is_foreground_elevated_inaccessible, is_logon_task_installed, is_maximized, is_resizable,
+    is_snappable, is_valid_window, lock_or_recover, monitor_index_for_window, normal_rect,
+    place_window_with_restore, read_current_snap_settings, restore_all_window_corners,
+    restore_saved_settings, restore_window_corners, to_wide_null, uninstall_logon_task,
+    visible_rect, window_class_name, ElevatedSnapPassthrough, KeyboardHook, OwnedHandle,
     SettingsGuard, SnapCommand, DEFAULT_FULL_DISABLE_SNAP,
 };
 
@@ -70,7 +72,7 @@ enum SingleInstanceAcquire {
 }
 
 /// RAII wrapper around the named single-instance Win32 mutex handle.
-struct SingleInstanceGuard(HANDLE);
+struct SingleInstanceGuard(#[allow(dead_code)] OwnedHandle);
 
 impl SingleInstanceGuard {
     fn try_acquire() -> Result<SingleInstanceAcquire, String> {
@@ -79,16 +81,19 @@ impl SingleInstanceGuard {
 
     fn try_acquire_named(name: &str) -> Result<SingleInstanceAcquire, String> {
         let wide = to_wide_null(name);
+        // SAFETY: `wide` is NUL-terminated UTF-16; returned handle is owned and
+        // immediately wrapped in `OwnedHandle`.
         match unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) } {
             Ok(handle) => {
+                let owned = OwnedHandle(handle);
+                // SAFETY: `GetLastError` immediately inspects whether `CreateMutexW`
+                // opened an existing named mutex.
                 let last_err = unsafe { GetLastError() };
                 if last_err == ERROR_ALREADY_EXISTS {
-                    unsafe {
-                        let _ = CloseHandle(handle);
-                    }
+                    drop(owned);
                     Ok(SingleInstanceAcquire::AlreadyRunning { elevated: false })
                 } else {
-                    Ok(SingleInstanceAcquire::Acquired(Self(handle)))
+                    Ok(SingleInstanceAcquire::Acquired(Self(owned)))
                 }
             }
             Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
@@ -101,14 +106,90 @@ impl SingleInstanceGuard {
     }
 }
 
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() && !self.0 .0.is_null() {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-        }
+/// Direct `MouseSnapHandler` sending `MouseEvent` into the unified `LoopEvent`
+/// channel (eliminates an extra forwarder thread and channel hop).
+struct LoopMouseHandler {
+    tx: mpsc::Sender<LoopEvent>,
+}
+
+impl MouseSnapHandler for LoopMouseHandler {
+    fn on_snap(&mut self, request: MouseSnapRequest) {
+        let _ = self.tx.send(LoopEvent::Mouse(MouseEvent::Snap(request)));
     }
+
+    fn on_drag_started(&mut self, hwnd: HWND) {
+        let _ = self.tx.send(LoopEvent::Mouse(MouseEvent::DragStarted {
+            hwnd: hwnd.0 as isize,
+        }));
+    }
+
+    fn on_resized(&mut self, hwnd: HWND) {
+        let _ = self.tx.send(LoopEvent::Mouse(MouseEvent::Resized {
+            hwnd: hwnd.0 as isize,
+        }));
+    }
+
+    fn on_untiled(&mut self, hwnd: HWND, restored_rect: Rect) {
+        let _ = self.tx.send(LoopEvent::Mouse(MouseEvent::Untiled {
+            hwnd: hwnd.0 as isize,
+            restored_rect,
+        }));
+    }
+
+    fn on_window_destroyed(&mut self, hwnd: HWND) {
+        let _ = self.tx.send(LoopEvent::Mouse(MouseEvent::WindowDestroyed {
+            hwnd: hwnd.0 as isize,
+        }));
+    }
+}
+
+/// Appends a diagnostic message to `%LOCALAPPDATA%\WindowsWindowSnapping\crash.log`
+/// so fatal errors or panics in the console-less `wwsw.exe` binary leave an
+/// inspectable record.
+fn log_fallback_error(message: &str) {
+    let Some(local_app_data) = env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let dir = PathBuf::from(local_app_data).join("WindowsWindowSnapping");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("crash.log");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "[{ts}] wws: {message}");
+    }
+}
+
+fn install_panic_hook() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // If this panic is already being caught at a Win32 hook/window-proc
+            // FFI boundary (`catch_ffi_unwind`), avoid slow file I/O, cross-process
+            // Win32 calls, or shutting down the daemon inside the hook callback.
+            if crate::win32::is_in_ffi_catch() {
+                return;
+            }
+            let thread_name = thread::current().name().unwrap_or("<unnamed>").to_string();
+            log_fallback_error(&format!("panic on thread '{thread_name}': {info}"));
+            // Throwaway animation worker threads unwind their own RAII guards
+            // (`ConcealGuard`, `OverlayWindow`, `ActiveSlotGuard`) cleanly without
+            // revealing other concurrent animations or tearing down the daemon.
+            // For main/core daemon thread panics, restore all concealed windows
+            // non-blockingly and trigger graceful shutdown so `SettingsGuard`
+            // restores Windows native snap settings.
+            if !thread_name.starts_with("wws-anim-") {
+                restore_all_concealed_windows_nonblocking();
+                request_shutdown_nonblocking();
+            }
+            prev(info);
+        }));
+    });
 }
 
 /// Window class name for the hidden top-level shutdown/control window created
@@ -216,12 +297,13 @@ pub fn main_entry() -> ExitCode {
         Command::Install { elevated } => cmd_install(elevated),
         Command::Uninstall => cmd_uninstall(),
         Command::RestoreSettings => cmd_restore_settings(),
-        Command::Run(opts) => cmd_run(opts),
+        Command::Run(opts) => cmd_run(&opts),
     };
 
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            log_fallback_error(&err);
             eprintln!("wws: {err}");
             ExitCode::FAILURE
         }
@@ -332,10 +414,6 @@ RUN OPTIONS:
     );
 }
 
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 /// Prefer sibling `wwsw.exe` (zero-console Windows subsystem binary) next to
 /// `current_exe` when registering the logon task, falling back to `current_exe`.
 pub fn resolve_logon_task_exe(current_exe: &Path) -> PathBuf {
@@ -353,6 +431,8 @@ fn find_control_windows() -> Vec<HWND> {
     let mut found = Vec::new();
     let mut after = HWND::default();
     loop {
+        // SAFETY: `class_w` is NUL-terminated UTF-16; `FindWindowExW` safely enumerates
+        // top-level windows matching our control window class.
         let next = unsafe {
             FindWindowExW(
                 HWND::default(),
@@ -383,13 +463,13 @@ fn cmd_stop() -> Result<(), String> {
     let mut access_denied = 0usize;
     let mut posted = Vec::with_capacity(windows.len());
     for &hwnd in &windows {
+        // SAFETY: Posting `WM_CLOSE` to our discovered control window requests clean exit.
         match unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) } {
             Ok(()) => posted.push(hwnd),
             Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
                 access_denied += 1;
             }
             Err(_) => {
-                // Window may have already closed; still track for alive check below.
                 posted.push(hwnd);
             }
         }
@@ -398,6 +478,7 @@ fn cmd_stop() -> Result<(), String> {
     if !posted.is_empty() {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
+            // SAFETY: `IsWindow` safely polls whether each control HWND is still alive.
             let any_alive = posted.iter().any(|&h| unsafe { IsWindow(h).as_bool() });
             if !any_alive {
                 break;
@@ -412,6 +493,7 @@ fn cmd_stop() -> Result<(), String> {
         ));
     }
 
+    // SAFETY: `IsWindow` safely counts any remaining live control windows.
     let remaining = windows
         .iter()
         .filter(|&&h| unsafe { IsWindow(h).as_bool() })
@@ -525,15 +607,22 @@ fn cmd_restore_settings() -> Result<(), String> {
     Ok(())
 }
 
+fn request_shutdown_nonblocking() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    if let Ok(guard) = SHUTDOWN_TX.try_lock() {
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(LoopEvent::Shutdown);
+        }
+    }
+}
+
 fn request_shutdown(wait_for_cleanup: bool, session_ending: bool, pump_messages: bool) {
     if session_ending {
         IS_SESSION_ENDING.store(true, Ordering::SeqCst);
     }
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
-    if let Ok(guard) = SHUTDOWN_TX.lock() {
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(LoopEvent::Shutdown);
-        }
+    if let Some(tx) = lock_or_recover(&SHUTDOWN_TX).as_ref() {
+        let _ = tx.send(LoopEvent::Shutdown);
     }
     if wait_for_cleanup {
         for _ in 0..200 {
@@ -542,6 +631,7 @@ fn request_shutdown(wait_for_cleanup: bool, session_ending: bool, pump_messages:
             }
             if pump_messages {
                 let mut msg = MSG::default();
+                // SAFETY: Draining thread messages during `WM_ENDSESSION` with valid stack `MSG`.
                 unsafe {
                     while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                         if msg.message == WM_QUIT {
@@ -559,7 +649,7 @@ fn request_shutdown(wait_for_cleanup: bool, session_ending: bool, pump_messages:
 }
 
 unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
-    match ctrl_type {
+    catch_ffi_unwind(BOOL(0), || match ctrl_type {
         CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
         | CTRL_SHUTDOWN_EVENT => {
             let session_ending = matches!(ctrl_type, CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT);
@@ -571,16 +661,15 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
             BOOL(1)
         }
         _ => BOOL(0),
-    }
+    })
 }
 
 fn install_ctrl_handler(tx: mpsc::Sender<LoopEvent>) {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     CLEANUP_COMPLETED.store(false, Ordering::SeqCst);
     IS_SESSION_ENDING.store(false, Ordering::SeqCst);
-    if let Ok(mut guard) = SHUTDOWN_TX.lock() {
-        *guard = Some(tx);
-    }
+    *lock_or_recover(&SHUTDOWN_TX) = Some(tx);
+    // SAFETY: Registers `console_ctrl_handler` with `SetConsoleCtrlHandler`.
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
     }
@@ -588,9 +677,7 @@ fn install_ctrl_handler(tx: mpsc::Sender<LoopEvent>) {
 
 fn clear_ctrl_handler() {
     CLEANUP_COMPLETED.store(true, Ordering::SeqCst);
-    if let Ok(mut guard) = SHUTDOWN_TX.lock() {
-        *guard = None;
-    }
+    *lock_or_recover(&SHUTDOWN_TX) = None;
 }
 
 unsafe extern "system" fn control_wnd_proc(
@@ -599,7 +686,7 @@ unsafe extern "system" fn control_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
+    catch_ffi_unwind(LRESULT(0), || match msg {
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wparam.0 != 0 {
@@ -615,15 +702,22 @@ unsafe extern "system" fn control_wnd_proc(
             LRESULT(0)
         }
         WM_CTRL_DESTROY => {
-            let _ = DestroyWindow(hwnd);
+            // SAFETY: `hwnd` is our owned control window receiving `WM_CTRL_DESTROY`.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
-            PostQuitMessage(0);
+            // SAFETY: Posts `WM_QUIT` to terminate `wws-ctrl-wnd`'s message loop.
+            unsafe {
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
+        // SAFETY: Standard fallback window procedure for unhandled messages.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    })
 }
 
 /// Hidden top-level Win32 message window (`WindowsWindowSnappingControl`) that
@@ -643,6 +737,7 @@ impl ControlWindowGuard {
             .spawn(move || {
                 let class_w = to_wide_null(CONTROL_WINDOW_CLASS);
                 let title_w = to_wide_null("WindowsWindowSnapping");
+                // SAFETY: `GetModuleHandleW(None)` retrieves the current process HMODULE.
                 let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
 
                 let wc = WNDCLASSW {
@@ -651,12 +746,14 @@ impl ControlWindowGuard {
                     lpszClassName: PCWSTR(class_w.as_ptr()),
                     ..Default::default()
                 };
+                // SAFETY: Registers our control window class using NUL-terminated UTF-16 name.
                 unsafe {
                     let _ = RegisterClassW(&wc);
                 }
 
                 // Top-level hidden WS_OVERLAPPED window (not HWND_MESSAGE) so
                 // Windows delivers WM_QUERYENDSESSION / WM_ENDSESSION on logoff/shutdown.
+                // SAFETY: Creates our thread-owned hidden control window; destroyed on `WM_CTRL_DESTROY`.
                 let hwnd = unsafe {
                     CreateWindowExW(
                         WINDOW_EX_STYLE(0),
@@ -680,9 +777,17 @@ impl ControlWindowGuard {
                 };
                 let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
-                let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-                unsafe {
-                    while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                let mut msg = MSG::default();
+                // Explicitly handle `0` (WM_QUIT) and `-1` (Win32 error) so a
+                // `GetMessageW` error can never spin infinitely.
+                loop {
+                    // SAFETY: Standard blocking Win32 thread message loop with stack `MSG`.
+                    let ret = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
+                    if ret.0 <= 0 {
+                        break;
+                    }
+                    // SAFETY: `msg` was populated by `GetMessageW` on this thread.
+                    unsafe {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
@@ -690,9 +795,17 @@ impl ControlWindowGuard {
             })
             .map_err(|e| format!("failed to spawn control window thread: {e}"))?;
 
-        let hwnd_raw = ready_rx
-            .recv_timeout(Duration::from_secs(3))
-            .map_err(|_| "timed out starting control window thread".to_string())??;
+        let hwnd_raw = match ready_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(raw)) => raw,
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = handle.join();
+                return Err("timed out starting control window thread".to_string());
+            }
+        };
 
         Ok(Self {
             hwnd_raw,
@@ -703,7 +816,9 @@ impl ControlWindowGuard {
     fn stop(&mut self) {
         if self.hwnd_raw != 0 {
             let hwnd = HWND(self.hwnd_raw as *mut c_void);
+            // SAFETY: Checking window liveness and posting `WM_CTRL_DESTROY` to our owned window.
             if unsafe { IsWindow(hwnd).as_bool() } {
+                // SAFETY: Posts `WM_CTRL_DESTROY` to close our control window cleanly.
                 let _ = unsafe { PostMessageW(hwnd, WM_CTRL_DESTROY, WPARAM(0), LPARAM(0)) };
             }
             self.hwnd_raw = 0;
@@ -732,7 +847,7 @@ fn build_tracer(opts: &RunOptions) -> Result<Arc<Tracer>, String> {
     }
 }
 
-fn cmd_run(opts: RunOptions) -> Result<(), String> {
+fn cmd_run(opts: &RunOptions) -> Result<(), String> {
     let instance_guard = match SingleInstanceGuard::try_acquire()? {
         SingleInstanceAcquire::Acquired(guard) => guard,
         SingleInstanceAcquire::AlreadyRunning { .. } => {
@@ -741,12 +856,13 @@ fn cmd_run(opts: RunOptions) -> Result<(), String> {
         }
     };
 
+    install_panic_hook();
     enable_per_monitor_dpi_v2()?;
-    let tracer = build_tracer(&opts)?;
+    let tracer = build_tracer(opts)?;
     let (event_tx, event_rx) = mpsc::channel::<LoopEvent>();
     install_ctrl_handler(event_tx.clone());
 
-    let run_result = run_event_loop(&opts, Arc::clone(&tracer), event_tx, event_rx, instance_guard);
+    let run_result = run_event_loop(opts, &tracer, event_tx, &event_rx, instance_guard);
     tracer.flush();
     clear_ctrl_handler();
     run_result
@@ -754,9 +870,9 @@ fn cmd_run(opts: RunOptions) -> Result<(), String> {
 
 fn run_event_loop(
     opts: &RunOptions,
-    tracer: Arc<Tracer>,
+    tracer: &Arc<Tracer>,
     event_tx: mpsc::Sender<LoopEvent>,
-    event_rx: mpsc::Receiver<LoopEvent>,
+    event_rx: &mpsc::Receiver<LoopEvent>,
     instance_guard: SingleInstanceGuard,
 ) -> Result<(), String> {
     // 1. Disable Windows native snap overlays/flyouts with crash-safe RAII restore.
@@ -764,9 +880,8 @@ fn run_event_loop(
     // 1b. On non-elevated installs, temporarily pass through regular Windows
     //     snapping whenever an elevated (Admin) window has focus.
     let mut elevated_passthrough =
-        ElevatedSnapPassthrough::start(settings_guard.passthrough_flags(), Arc::clone(&tracer));
-    tracer.trace(
-        "startup",
+        ElevatedSnapPassthrough::start(settings_guard.passthrough_flags(), Arc::clone(tracer));
+    tracer.trace_with("startup", || {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "elevated": is_elevated(),
@@ -776,8 +891,8 @@ fn run_event_loop(
             "fullDisableSnap": opts.full_disable_snap,
             "mouseSnap": !opts.no_mouse_snap,
             "osAnimations": os_animations_enabled(),
-        }),
-    );
+        })
+    });
 
     // 2. Initialize reveal animator.
     let anim_config = AnimationConfig {
@@ -787,46 +902,33 @@ fn run_event_loop(
             DEFAULT_BASE_DURATION_MS
         },
         safe_animation: opts.safe_animation,
-        enable_dwm_thumbnail: true,
     };
-    let animator = Arc::new(Animator::new(anim_config, Arc::clone(&tracer)));
+    let animator = Arc::new(Animator::new(anim_config, Arc::clone(tracer)));
 
-    // 3. Start global WH_KEYBOARD_LL hook and forward commands into unified channel.
-    let (key_tx, key_rx) = mpsc::channel::<SnapCommand>();
-    let mut keyboard_hook = KeyboardHook::start(key_tx)?;
-    let key_fwd_tx = event_tx.clone();
-    let key_fwd_thread = thread::Builder::new()
-        .name("wws-key-fwd".to_string())
-        .spawn(move || {
-            while let Ok(cmd) = key_rx.recv() {
-                if key_fwd_tx.send(LoopEvent::Key(cmd)).is_err() {
-                    break;
-                }
-            }
-        })
-        .ok();
+    // 3. Start global WH_KEYBOARD_LL hook sending directly into the unified channel
+    //    (no extra forwarder thread).
+    let key_tx = event_tx.clone();
+    let mut keyboard_hook = KeyboardHook::start_with(move |cmd| {
+        let _ = key_tx.send(LoopEvent::Key(cmd));
+    })?;
 
-    // 4. Start custom mouse snapping controller (unless disabled).
-    let (mut mouse_controller, mouse_fwd_thread) = if opts.no_mouse_snap {
-        (None, None)
+    // 4. Start custom mouse snapping controller sending directly into the unified
+    //    channel (no extra forwarder thread).
+    let mut mouse_controller = if opts.no_mouse_snap {
+        None
     } else {
         let mouse_cfg = MouseConfig {
             enable_drag_from_maximize: opts.full_disable_snap,
             ..MouseConfig::default()
         };
-        let (ctrl, mouse_rx) = MouseController::start_channel(mouse_cfg, Arc::clone(&tracer))?;
-        let mouse_fwd_tx = event_tx.clone();
-        let fwd_handle = thread::Builder::new()
-            .name("wws-mouse-fwd".to_string())
-            .spawn(move || {
-                while let Ok(ev) = mouse_rx.recv() {
-                    if mouse_fwd_tx.send(LoopEvent::Mouse(ev)).is_err() {
-                        break;
-                    }
-                }
-            })
-            .ok();
-        (Some(ctrl), fwd_handle)
+        let ctrl = MouseController::start_with_handler(
+            mouse_cfg,
+            Arc::clone(tracer),
+            LoopMouseHandler {
+                tx: event_tx.clone(),
+            },
+        )?;
+        Some(ctrl)
     };
 
     let states: Arc<Mutex<HashMap<isize, WindowState>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -848,24 +950,20 @@ fn run_event_loop(
     );
     tracer.flush();
 
-    // 5. Unified event loop.
+    // 5. Unified event loop (pure blocking `recv()` => 0 idle CPU wakeups/sec;
+    //    every shutdown path sends `LoopEvent::Shutdown`).
     loop {
         if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             break;
         }
 
-        let next_event = if let Some(ev) = deferred.pop_front() {
-            Some(ev)
+        let event = if let Some(ev) = deferred.pop_front() {
+            ev
         } else {
-            match event_rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(ev) => Some(ev),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            match event_rx.recv() {
+                Ok(ev) => ev,
+                Err(_) => break,
             }
-        };
-
-        let Some(event) = next_event else {
-            continue;
         };
 
         match event {
@@ -890,7 +988,7 @@ fn run_event_loop(
                     &mut next_gen,
                     &animator,
                     mouse_controller.as_ref(),
-                    &tracer,
+                    tracer,
                 );
                 prune_invalid_states(&states);
                 tracer.flush();
@@ -901,7 +999,7 @@ fn run_event_loop(
                     &states,
                     &animator,
                     mouse_controller.as_ref(),
-                    &tracer,
+                    tracer,
                 );
                 tracer.flush();
             }
@@ -910,7 +1008,7 @@ fn run_event_loop(
 
     // 6. Deterministic shutdown order: cancel animations (bounded so a hung app
     //    cannot block cleanup) -> stop hooks/controllers -> restore corners & settings.
-    tracer.trace("shutdown", json!({}));
+    tracer.trace_with("shutdown", || json!({}));
     animator.cancel_all_with_timeout(Duration::from_millis(500));
     keyboard_hook.stop();
     if let Some(mut ctrl) = mouse_controller.take() {
@@ -920,12 +1018,6 @@ fn run_event_loop(
         passthrough.stop();
     }
     drop(event_tx);
-    if let Some(handle) = key_fwd_thread {
-        let _ = handle.join();
-    }
-    if let Some(handle) = mouse_fwd_thread {
-        let _ = handle.join();
-    }
     restore_all_window_corners();
     let restore_res = if IS_SESSION_ENDING.load(Ordering::SeqCst) {
         settings_guard.restore_quiet()
@@ -933,6 +1025,7 @@ fn run_event_loop(
         settings_guard.restore()
     };
     if let Err(err) = restore_res {
+        log_fallback_error(&format!("failed to restore snap settings cleanly: {err}"));
         eprintln!("wws: warning: failed to restore snap settings cleanly: {err}");
     }
     tracer.flush();
@@ -959,32 +1052,28 @@ fn handle_keyboard_snap(
     let app_name = window_class_name(hwnd);
 
     if is_foreground_elevated_inaccessible(hwnd) {
-        tracer.trace(
-            "rejected-uipi",
+        tracer.trace_with("rejected-uipi", || {
             json!({
                 "hwnd": hwnd_raw,
                 "app": app_name,
                 "directions": directions,
                 "hint": "elevated foreground window requires elevated wws (install --elevated)",
-            }),
-        );
+            })
+        });
         return;
     }
 
     let maximized = is_maximized(hwnd);
     if !is_snappable(hwnd) || (!maximized && !is_resizable(hwnd)) {
-        tracer.trace(
-            "rejected-capability",
+        tracer.trace_with("rejected-capability", || {
             json!({
                 "hwnd": hwnd_raw,
                 "app": app_name,
                 "directions": directions,
                 "maximized": maximized,
-            }),
-        );
-        if let Ok(mut map) = states.lock() {
-            map.remove(&hwnd_raw);
-        }
+            })
+        });
+        lock_or_recover(states).remove(&hwnd_raw);
         return;
     }
 
@@ -993,7 +1082,8 @@ fn handle_keyboard_snap(
         return;
     }
 
-    // Interrupt any running animation and get its exact current on-screen outline.
+    // Interrupt any running animation (bounded so a hung app cannot stall the daemon)
+    // and get its exact current on-screen outline.
     let interrupted_outline = animator.cancel_for(hwnd);
     let was_animating = interrupted_outline.is_some();
 
@@ -1005,10 +1095,8 @@ fn handle_keyboard_snap(
     };
     let current_mon = monitors[current_mon_idx];
 
-    let prior_state = states.lock().ok().and_then(|map| map.get(&hwnd_raw).copied());
+    let prior_state = lock_or_recover(states).get(&hwnd_raw).copied();
 
-    // Determine whether existing tracked state still applies.
-    // An interrupted snap continues from its intended layout & monitor (if that monitor still exists).
     let (tracked, start_mon_idx, base_layout) = if let Some(state) = prior_state {
         if was_animating {
             if let Some(idx) = monitors.iter().position(|m| m.id == state.monitor_id) {
@@ -1054,8 +1142,7 @@ fn handle_keyboard_snap(
     let target_rect = rectangle(layout, target_mon.work_area);
     let maximize = layout.is_full();
 
-    tracer.trace(
-        "decision",
+    tracer.trace_with("decision", || {
         json!({
             "hwnd": hwnd_raw,
             "app": app_name,
@@ -1067,29 +1154,24 @@ fn handle_keyboard_snap(
             "layout": layout,
             "target": target_rect,
             "maximize": maximize,
-        }),
-    );
+        })
+    });
 
-    // At an outer edge, an unchanged accepted half needs no new placement transaction.
     if tracked
         && !was_animating
         && target_mon_idx == start_mon_idx
         && prior_state.is_some_and(|s| same_frame(target_rect, s.rect, 0) && s.layout == layout)
     {
-        tracer.trace(
-            "unchanged",
+        tracer.trace_with("unchanged", || {
             json!({
                 "hwnd": hwnd_raw,
                 "app": app_name,
                 "directions": directions,
-            }),
-        );
+            })
+        });
         return;
     }
 
-    // Preserve pre-snap floating rect so dragging a keyboard-snapped window out
-    // OR maximizing via `Win+Up` twice (`Top` -> `Full`) restores its original
-    // floating dimensions instead of the intermediate snapped half.
     let preserved_floating = if tracked {
         prior_state
             .and_then(|s| s.untiled_rect)
@@ -1101,27 +1183,26 @@ fn handle_keyboard_snap(
     } else {
         normal_rect(hwnd)
     };
+    let had_prior_untiled = mouse_ctrl.and_then(|c| c.untiled_rect(hwnd)).is_some();
     if let (Some(ctrl), Some(floating)) = (mouse_ctrl, preserved_floating) {
         ctrl.record_tiled(hwnd, floating);
     }
 
     let from_rect = interrupted_outline.unwrap_or(current_visible);
-    let gen = *next_gen;
+    let generation = *next_gen;
     *next_gen = next_gen.wrapping_add(1);
 
-    if let Ok(mut map) = states.lock() {
-        map.insert(
-            hwnd_raw,
-            WindowState {
-                layout,
-                monitor_id: target_mon.id,
-                rect: target_rect,
-                frame: target_rect,
-                untiled_rect: preserved_floating,
-                generation: gen,
-            },
-        );
-    }
+    let prev_state = lock_or_recover(states).insert(
+        hwnd_raw,
+        WindowState {
+            layout,
+            monitor_id: target_mon.id,
+            rect: target_rect,
+            frame: target_rect,
+            untiled_rect: preserved_floating,
+            generation,
+        },
+    );
 
     let states_for_apply = Arc::clone(states);
     let tracer_for_apply = Arc::clone(tracer);
@@ -1130,7 +1211,7 @@ fn handle_keyboard_snap(
     let monitors_for_apply = monitors;
     let restore_normal_rect = if maximize { preserved_floating } else { None };
 
-    animator.animate_snap(hwnd, from_rect, target_rect, app_name, move |rect| {
+    let started = animator.animate_snap(hwnd, from_rect, target_rect, app_name, move |rect| {
         let hw = hwnd_from_raw(hwnd_raw);
         match place_window_with_restore(
             hw,
@@ -1141,41 +1222,65 @@ fn handle_keyboard_snap(
             restore_normal_rect,
         ) {
             Ok(placed) => {
-                if let Ok(mut map) = states_for_apply.lock() {
+                {
+                    let mut map = lock_or_recover(&states_for_apply);
                     if let Some(entry) = map.get_mut(&hwnd_raw) {
-                        if entry.generation == gen {
+                        if entry.generation == generation {
                             entry.frame = placed.visible_rect;
                         }
                     }
                 }
-                tracer_for_apply.trace(
-                    "placed",
+                tracer_for_apply.trace_with("placed", || {
                     json!({
                         "hwnd": hwnd_raw,
                         "app": app_for_apply,
                         "frame": placed.visible_rect,
                         "maximized": placed.maximized,
                         "minSizeClamped": placed.min_size_clamped,
-                    }),
-                );
+                    })
+                });
             }
             Err(err) => {
-                if let Ok(mut map) = states_for_apply.lock() {
-                    if map.get(&hwnd_raw).is_some_and(|e| e.generation == gen) {
+                {
+                    let mut map = lock_or_recover(&states_for_apply);
+                    if map
+                        .get(&hwnd_raw)
+                        .is_some_and(|e| e.generation == generation)
+                    {
                         map.remove(&hwnd_raw);
                     }
                 }
-                tracer_for_apply.trace(
-                    "place-error",
+                tracer_for_apply.trace_with("place-error", || {
                     json!({
                         "hwnd": hwnd_raw,
                         "app": app_for_apply,
                         "error": err,
-                    }),
-                );
+                    })
+                });
             }
         }
     });
+
+    if !started {
+        // Animation was skipped because a supervised timed-out worker still owns
+        // this HWND; roll back optimistic state updates so metadata stays accurate.
+        let mut map = lock_or_recover(states);
+        if map
+            .get(&hwnd_raw)
+            .is_some_and(|e| e.generation == generation)
+        {
+            if let Some(prev) = prev_state {
+                map.insert(hwnd_raw, prev);
+            } else {
+                map.remove(&hwnd_raw);
+            }
+        }
+        if !had_prior_untiled {
+            if let Some(ctrl) = mouse_ctrl {
+                ctrl.clear_tiled(hwnd);
+            }
+        }
+    }
 }
 
 fn handle_mouse_event(
@@ -1190,19 +1295,15 @@ fn handle_mouse_event(
             let hw = hwnd_from_raw(hwnd);
             let _ = animator.cancel_for(hw);
             restore_window_corners(hw);
-            if let Ok(mut map) = states.lock() {
-                map.remove(&hwnd);
-            }
-            tracer.trace("mouse-drag-start", json!({ "hwnd": hwnd }));
+            lock_or_recover(states).remove(&hwnd);
+            tracer.trace_with("mouse-drag-start", || json!({ "hwnd": hwnd }));
         }
         MouseEvent::Resized { hwnd } => {
             let hw = hwnd_from_raw(hwnd);
             let _ = animator.cancel_for(hw);
             restore_window_corners(hw);
-            if let Ok(mut map) = states.lock() {
-                map.remove(&hwnd);
-            }
-            tracer.trace("mouse-resize", json!({ "hwnd": hwnd }));
+            lock_or_recover(states).remove(&hwnd);
+            tracer.trace_with("mouse-resize", || json!({ "hwnd": hwnd }));
         }
         MouseEvent::Untiled {
             hwnd,
@@ -1210,21 +1311,17 @@ fn handle_mouse_event(
         } => {
             let hw = hwnd_from_raw(hwnd);
             restore_window_corners(hw);
-            if let Ok(mut map) = states.lock() {
-                map.remove(&hwnd);
-            }
-            tracer.trace(
+            lock_or_recover(states).remove(&hwnd);
+            tracer.trace_with(
                 "mouse-untile",
-                json!({ "hwnd": hwnd, "restoredRect": restored_rect }),
+                || json!({ "hwnd": hwnd, "restoredRect": restored_rect }),
             );
         }
         MouseEvent::WindowDestroyed { hwnd } => {
             let hw = hwnd_from_raw(hwnd);
             let _ = animator.cancel_for(hw);
             restore_window_corners(hw);
-            if let Ok(mut map) = states.lock() {
-                map.remove(&hwnd);
-            }
+            lock_or_recover(states).remove(&hwnd);
         }
         MouseEvent::Snap(req) => {
             handle_mouse_snap(req, states, animator, mouse_ctrl, tracer);
@@ -1246,17 +1343,15 @@ fn handle_mouse_snap(
     let app_name = window_class_name(hw);
 
     // Per RULES.md: an already mouse-snapped window starts a fresh keyboard sequence.
-    if let Ok(mut map) = states.lock() {
-        map.remove(&req.hwnd);
-    }
+    lock_or_recover(states).remove(&req.hwnd);
 
+    let had_prior_untiled = mouse_ctrl.and_then(|c| c.untiled_rect(hw)).is_some();
     if let Some(ctrl) = mouse_ctrl {
         ctrl.record_tiled(hw, req.untiled_rect);
     }
 
     let from_rect = animator.cancel_for(hw).unwrap_or(req.from_rect);
-    tracer.trace(
-        "mouse-snap",
+    tracer.trace_with("mouse-snap", || {
         json!({
             "hwnd": req.hwnd,
             "app": app_name,
@@ -1265,8 +1360,8 @@ fn handle_mouse_snap(
             "from": from_rect,
             "target": req.target_rect,
             "maximize": req.maximize,
-        }),
-    );
+        })
+    });
 
     let tracer_for_apply = Arc::clone(tracer);
     let app_for_apply = app_name.clone();
@@ -1278,10 +1373,10 @@ fn handle_mouse_snap(
         None
     };
     let hwnd_raw = req.hwnd;
+    let monitors = enumerate_monitors();
 
-    animator.animate_snap(hw, from_rect, req.target_rect, app_name, move |rect| {
+    let started = animator.animate_snap(hw, from_rect, req.target_rect, app_name, move |rect| {
         let target_hw = hwnd_from_raw(hwnd_raw);
-        let monitors = enumerate_monitors();
         match place_window_with_restore(
             target_hw,
             rect,
@@ -1291,36 +1386,39 @@ fn handle_mouse_snap(
             restore_normal_rect,
         ) {
             Ok(placed) => {
-                tracer_for_apply.trace(
-                    "mouse-placed",
+                tracer_for_apply.trace_with("mouse-placed", || {
                     json!({
                         "hwnd": hwnd_raw,
                         "app": app_for_apply,
                         "frame": placed.visible_rect,
                         "maximized": placed.maximized,
                         "minSizeClamped": placed.min_size_clamped,
-                    }),
-                );
+                    })
+                });
             }
             Err(err) => {
-                tracer_for_apply.trace(
-                    "mouse-place-error",
+                tracer_for_apply.trace_with("mouse-place-error", || {
                     json!({
                         "hwnd": hwnd_raw,
                         "app": app_for_apply,
                         "error": err,
-                    }),
-                );
+                    })
+                });
             }
         }
     });
+
+    if !started && !had_prior_untiled {
+        if let Some(ctrl) = mouse_ctrl {
+            ctrl.clear_tiled(hw);
+        }
+    }
 }
 
 fn prune_invalid_states(states: &Arc<Mutex<HashMap<isize, WindowState>>>) {
-    if let Ok(mut map) = states.lock() {
-        if map.len() > 64 {
-            map.retain(|&raw, _| is_valid_window(hwnd_from_raw(raw)));
-        }
+    let mut map = lock_or_recover(states);
+    if map.len() > 64 {
+        map.retain(|&raw, _| is_valid_window(hwnd_from_raw(raw)));
     }
 }
 
@@ -1419,6 +1517,7 @@ mod tests {
 
         // Posting WM_CLOSE requests shutdown while keeping the control window
         // alive until ControlWindowGuard::stop() completes teardown.
+        // SAFETY: `hwnd` is the live control window created by `ControlWindowGuard::start`.
         let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
         let deadline = Instant::now() + Duration::from_secs(1);
         while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) && Instant::now() < deadline {
@@ -1426,6 +1525,7 @@ mod tests {
         }
         assert!(SHUTDOWN_REQUESTED.load(Ordering::SeqCst));
         assert!(
+            // SAFETY: `IsWindow` safely validates any HWND value.
             unsafe { IsWindow(hwnd).as_bool() },
             "control window must remain alive during teardown until stop()"
         );

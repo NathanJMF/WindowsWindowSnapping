@@ -11,22 +11,18 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::json;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+    BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetColorizationColor};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-    HBITMAP, HDC, HGDIOBJ,
-};
+use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
+use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HDC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -34,22 +30,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PeekMessageW, PostThreadMessageW, RegisterClassExW, SetWindowPos, ShowWindow, TranslateMessage,
     UnregisterClassW, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, HWND_TOP,
     MA_NOACTIVATE, MSG, PM_NOREMOVE, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_MOUSEACTIVATE, WM_NCHITTEST,
-    WM_QUIT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, UPDATE_LAYERED_WINDOW_FLAGS, WM_APP,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_QUIT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::core::geometry::{ease_out_cubic, interpolate_rect, Rect};
+use crate::core::monitor::scale_px_for_dpi;
 use crate::core::trace::Tracer;
+use crate::win32::dib::{OwnedDib, VsyncPacer, DEFAULT_MAX_DIB_BYTES};
 use crate::win32::dpi::DEFAULT_DPI;
 use crate::win32::window::is_valid_window;
+use crate::win32::{catch_ffi_unwind, to_wide_null};
 
 /// Custom thread message waking the preview thread to drain commands.
 const WM_PREVIEW_WAKE: u32 = WM_APP + 0x41;
-/// Threshold below which a `DwmFlush()` return is treated as non-blocking (headless/RDP).
-const VSYNC_FAST_THRESHOLD_US: u64 = 200;
-/// Consecutive near-zero `DwmFlush()` returns before falling back to a short sleep.
-const VSYNC_FAST_STREAK_LIMIT: u8 = 2;
 
 /// Visual styling and transition timings for the snap preview overlay.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -135,8 +130,7 @@ fn scale_for_dpi(dpi: u32) -> f64 {
 
 #[inline]
 fn scale_i32(logical_px: i32, dpi: u32) -> i32 {
-    let eff = if dpi == 0 { DEFAULT_DPI } else { dpi };
-    ((logical_px as i64 * eff as i64 + 48) / 96) as i32
+    scale_px_for_dpi(logical_px, dpi)
 }
 
 /// Insets `rect` uniformly by `margin` pixels on all four sides, keeping at least
@@ -186,18 +180,15 @@ fn composite_premul_pixel(
     if out_a <= 0.0 {
         return 0;
     }
-    let out_r = (fill_rgba.0 as f32 * fa
-        + outer_border_rgba.0 as f32 * oa
-        + inner_rim_rgba.0 as f32 * ra)
-        .clamp(0.0, 255.0);
-    let out_g = (fill_rgba.1 as f32 * fa
-        + outer_border_rgba.1 as f32 * oa
-        + inner_rim_rgba.1 as f32 * ra)
-        .clamp(0.0, 255.0);
-    let out_b = (fill_rgba.2 as f32 * fa
-        + outer_border_rgba.2 as f32 * oa
-        + inner_rim_rgba.2 as f32 * ra)
-        .clamp(0.0, 255.0);
+    let out_r =
+        (fill_rgba.0 as f32 * fa + outer_border_rgba.0 as f32 * oa + inner_rim_rgba.0 as f32 * ra)
+            .clamp(0.0, 255.0);
+    let out_g =
+        (fill_rgba.1 as f32 * fa + outer_border_rgba.1 as f32 * oa + inner_rim_rgba.1 as f32 * ra)
+            .clamp(0.0, 255.0);
+    let out_b =
+        (fill_rgba.2 as f32 * fa + outer_border_rgba.2 as f32 * oa + inner_rim_rgba.2 as f32 * ra)
+            .clamp(0.0, 255.0);
 
     let a_u8 = (out_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
     // Clamp premultiplied channels to <= alpha so UpdateLayeredWindow never overflows.
@@ -292,7 +283,7 @@ pub fn render_rounded_rect_bgra_strided(
 
     for y in 0..h {
         let row = &mut buf[y * s..y * s + w];
-        if y < top_band || y >= bottom_start || left_band >= right_start {
+        if left_band >= right_start {
             for (x, px) in row.iter_mut().enumerate() {
                 *px = eval_pixel(x, y);
             }
@@ -300,7 +291,14 @@ pub fn render_rounded_rect_bgra_strided(
             for (x, px) in row[..left_band].iter_mut().enumerate() {
                 *px = eval_pixel(x, y);
             }
-            row[left_band..right_start].fill(solid_fill);
+            // In top/bottom edge bands, every pixel in `left_band..right_start`
+            // has identical SDF distance to the horizontal edge, so evaluate once per row.
+            let span_px = if y < top_band || y >= bottom_start {
+                eval_pixel(left_band, y)
+            } else {
+                solid_fill
+            };
+            row[left_band..right_start].fill(span_px);
             for (offset, px) in row[right_start..].iter_mut().enumerate() {
                 *px = eval_pixel(right_start + offset, y);
             }
@@ -490,6 +488,7 @@ impl PreviewAnimator {
 pub fn query_system_accent_rgb() -> (u8, u8, u8) {
     let mut color: u32 = 0;
     let mut opaque = BOOL(0);
+    // SAFETY: `color` and `opaque` are valid stack out-parameters for `DwmGetColorizationColor`.
     let ok = unsafe { DwmGetColorizationColor(&mut color, &mut opaque) };
     if ok.is_ok() && color != 0 {
         let r = ((color >> 16) & 0xFF) as u8;
@@ -503,95 +502,7 @@ pub fn query_system_accent_rgb() -> (u8, u8, u8) {
     (0, 120, 215)
 }
 
-/// RAII wrapper around a top-down 32-bit BGRA DIB section selected into a
-/// memory DC for `UpdateLayeredWindow`.
-struct LayeredSurface {
-    hdc: HDC,
-    bitmap: HBITMAP,
-    old_bitmap: HGDIOBJ,
-    bits: *mut u32,
-    width: u32,
-    height: u32,
-}
-
-impl LayeredSurface {
-    fn new(width: u32, height: u32) -> Option<Self> {
-        let w = width.max(1);
-        let h = height.max(1);
-        unsafe {
-            let screen_dc = GetDC(HWND::default());
-            let hdc = if !screen_dc.is_invalid() {
-                let dc = CreateCompatibleDC(screen_dc);
-                let _ = ReleaseDC(HWND::default(), screen_dc);
-                dc
-            } else {
-                CreateCompatibleDC(HDC::default())
-            };
-            if hdc.0.is_null() {
-                return None;
-            }
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w as i32,
-                    biHeight: -(h as i32), // top-down DIB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut raw_bits: *mut c_void = null_mut();
-            let bitmap = match CreateDIBSection(
-                hdc,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut raw_bits,
-                HANDLE::default(),
-                0,
-            ) {
-                Ok(bmp) if !bmp.0.is_null() && !raw_bits.is_null() => bmp,
-                _ => {
-                    let _ = DeleteDC(hdc);
-                    return None;
-                }
-            };
-            let old_bitmap = SelectObject(hdc, HGDIOBJ(bitmap.0));
-            Some(Self {
-                hdc,
-                bitmap,
-                old_bitmap,
-                bits: raw_bits.cast::<u32>(),
-                width: w,
-                height: h,
-            })
-        }
-    }
-
-    fn pixels_mut(&mut self) -> &mut [u32] {
-        let len = (self.width as usize) * (self.height as usize);
-        unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
-    }
-}
-
-impl Drop for LayeredSurface {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.hdc.0.is_null() {
-                if !self.old_bitmap.0.is_null() {
-                    let _ = SelectObject(self.hdc, self.old_bitmap);
-                }
-                if !self.bitmap.0.is_null() {
-                    let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
-                }
-                let _ = DeleteDC(self.hdc);
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 enum PreviewCommand {
     ShowZone {
         target_rect: Rect,
@@ -629,13 +540,21 @@ impl PreviewOverlay {
         let join = thread::Builder::new()
             .name("wws-snap-preview".to_string())
             .spawn(move || {
-                run_preview_thread(style, tracer, rx, ready_tx);
+                run_preview_thread(style, tracer, &rx, &ready_tx);
             })
             .map_err(|e| format!("failed to spawn preview overlay thread: {e}"))?;
 
-        let (thread_id, hwnd) = ready_rx
-            .recv()
-            .map_err(|_| "preview overlay thread exited before initialization".to_string())??;
+        let (thread_id, hwnd) = match ready_rx.recv() {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
+                let _ = join.join();
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = join.join();
+                return Err("preview overlay thread exited before initialization".to_string());
+            }
+        };
 
         Ok(Self {
             tx,
@@ -681,6 +600,8 @@ impl PreviewOverlay {
     }
 
     fn wake(&self) {
+        // SAFETY: `self.thread_id` was captured after the preview thread created
+        // its Win32 message queue.
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_PREVIEW_WAKE, WPARAM(0), LPARAM(0));
         }
@@ -690,6 +611,7 @@ impl PreviewOverlay {
 impl Drop for PreviewOverlay {
     fn drop(&mut self) {
         let _ = self.tx.send(PreviewCommand::Shutdown);
+        // SAFETY: Posting `WM_QUIT` wakes the preview thread cleanly.
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
         }
@@ -705,17 +627,14 @@ unsafe extern "system" fn preview_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match msg {
+    catch_ffi_unwind(LRESULT(0), || match msg {
         // Belt-and-suspenders: never activate or steal focus under any circumstance.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         // Belt-and-suspenders: completely click-through even without WS_EX_TRANSPARENT.
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-fn encode_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+        // SAFETY: Forwarding unhandled window messages to `DefWindowProcW`.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    })
 }
 
 struct OverlayRuntime {
@@ -725,13 +644,14 @@ struct OverlayRuntime {
     tracer: Arc<Tracer>,
     animator: PreviewAnimator,
     dragged_hwnd: HWND,
-    surface: Option<LayeredSurface>,
+    surface: Option<OwnedDib>,
     rendered_dims: (u32, u32, u32), // (width, height, dpi)
+    last_presented: Option<(Rect, u8)>,
     window_shown: bool,
     z_order_dirty: bool,
     animating: bool,
     last_tick: Instant,
-    fast_flush_streak: u8,
+    pacer: VsyncPacer,
 }
 
 impl OverlayRuntime {
@@ -746,11 +666,12 @@ impl OverlayRuntime {
             dragged_hwnd: HWND::default(),
             surface: None,
             rendered_dims: (0, 0, 0),
+            last_presented: None,
             window_shown: false,
             z_order_dirty: true,
             animating: false,
             last_tick: Instant::now(),
-            fast_flush_streak: 0,
+            pacer: VsyncPacer::new(),
         }
     }
 
@@ -760,31 +681,24 @@ impl OverlayRuntime {
     }
 
     fn wait_vsync(&mut self) {
-        let t = Instant::now();
-        let ok = unsafe { DwmFlush().is_ok() };
-        let elapsed_us = t.elapsed().as_micros() as u64;
-        if !ok {
-            self.fast_flush_streak = 0;
-            thread::sleep(Duration::from_millis(4));
-        } else if elapsed_us < VSYNC_FAST_THRESHOLD_US {
-            self.fast_flush_streak = self.fast_flush_streak.saturating_add(1);
-            if self.fast_flush_streak >= VSYNC_FAST_STREAK_LIMIT {
-                thread::sleep(Duration::from_millis(4));
-            }
-        } else {
-            self.fast_flush_streak = 0;
-        }
+        self.pacer.wait();
     }
 
     fn hide_window(&mut self) {
         self.animating = false;
         self.z_order_dirty = true;
+        self.last_presented = None;
         if self.window_shown {
+            // SAFETY: `self.hwnd` is our owned preview overlay window on this thread.
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
             self.window_shown = false;
         }
+        // Release the backing DIB when hidden so a 4K Full-zone preview (~33 MB)
+        // is never pinned indefinitely while the daemon sits idle.
+        self.surface = None;
+        self.rendered_dims = (0, 0, 0);
     }
 
     fn handle_command(&mut self, cmd: PreviewCommand) -> bool {
@@ -827,6 +741,7 @@ impl OverlayRuntime {
                 self.accent = style.accent_rgb.unwrap_or_else(query_system_accent_rgb);
                 // Invalidate cached raster so the next frame redraws with new style.
                 self.rendered_dims = (0, 0, 0);
+                self.last_presented = None;
                 true
             }
             PreviewCommand::Shutdown => {
@@ -855,91 +770,126 @@ impl OverlayRuntime {
         let h = frame.rect.height.max(1) as u32;
         let dpi = self.animator.dpi();
 
-        // Grow-only reusable DIB allocation: allocate only if current capacity is
-        // too small (never reallocate/destroy GDI bitmaps on every morph frame!).
+        // Grow-only reusable DIB allocation for the duration of a visible drag:
+        // allocate only if current capacity is too small, and drop on hide.
         let dims_changed = self.rendered_dims != (w, h, dpi) || self.surface.is_none();
         if dims_changed {
             let needs_alloc = self
                 .surface
                 .as_ref()
-                .is_none_or(|s| s.width < w || s.height < h);
+                .is_none_or(|s| s.width() < w || s.height() < h);
             if needs_alloc {
                 let target_w = self.animator.target_rect.width.max(1) as u32;
                 let target_h = self.animator.target_rect.height.max(1) as u32;
-                let prev_w = self.surface.as_ref().map_or(0, |s| s.width);
-                let prev_h = self.surface.as_ref().map_or(0, |s| s.height);
-                // Pre-size to cover the full target rect (and previous capacity) so
-                // expanding/morphing frames need zero further DIB allocations.
+                let prev_w = self.surface.as_ref().map_or(0, OwnedDib::width);
+                let prev_h = self.surface.as_ref().map_or(0, OwnedDib::height);
                 let cap_w = w.max(target_w).max(prev_w);
                 let cap_h = h.max(target_h).max(prev_h);
-                self.surface = LayeredSurface::new(cap_w, cap_h);
+                self.surface = OwnedDib::new(cap_w, cap_h, DEFAULT_MAX_DIB_BYTES).or_else(|| {
+                    // Across mixed landscape/portrait high-res monitors, the grow-only
+                    // bounding box `cap_w x cap_h` can exceed the 128 MiB cap; fall back
+                    // to the exact size needed for this frame/target.
+                    OwnedDib::new(w.max(target_w), h.max(target_h), DEFAULT_MAX_DIB_BYTES)
+                });
             }
             if let Some(surface) = self.surface.as_mut() {
-                let stride = surface.width;
+                let stride = surface.width();
                 let params = PreviewRenderParams::from_style(&self.style, self.accent, dpi);
-                render_rounded_rect_bgra_strided(surface.pixels_mut(), stride, w, h, &params);
+                render_rounded_rect_bgra_strided(surface.pixels_u32_mut(), stride, w, h, &params);
                 self.rendered_dims = (w, h, dpi);
             }
         }
 
-        let Some(surface) = self.surface.as_ref() else {
+        let Some(surface) = self.surface.as_mut() else {
+            self.animating = false;
             return;
         };
 
         let alpha = (frame.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: alpha,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        let dst = POINT {
-            x: frame.rect.x,
-            y: frame.rect.y,
-        };
-        let sz = SIZE {
-            cx: w as i32,
-            cy: h as i32,
-        };
-        let src = POINT { x: 0, y: 0 };
-
         let was_shown = self.window_shown;
-        // Fast path: when pixels didn't change and the layered surface is already
-        // live, omit hdcSrc so DWM updates position/opacity directly in <0.1 ms.
-        let src_hdc = if dims_changed || !was_shown {
-            surface.hdc
+
+        // Skip genuinely unchanged frames (same rendered surface, rect, and opacity).
+        let needs_present =
+            !was_shown || dims_changed || self.last_presented != Some((frame.rect, alpha));
+
+        let ulw_res = if !needs_present {
+            Ok(())
         } else {
-            HDC::default()
-        };
-        let ulw_res = unsafe {
-            UpdateLayeredWindow(
-                self.hwnd,
-                HDC::default(),
-                Some(&dst),
-                Some(&sz),
-                src_hdc,
-                if src_hdc.0.is_null() { None } else { Some(&src) },
-                windows::Win32::Foundation::COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            )
+            let dst = POINT {
+                x: frame.rect.x,
+                y: frame.rect.y,
+            };
+            let position_only = was_shown
+                && !dims_changed
+                && self
+                    .last_presented
+                    .is_some_and(|(_, prev_alpha)| prev_alpha == alpha);
+
+            if position_only {
+                // Microsoft UpdateLayeredWindow contract: when `hdcSrc` is NULL,
+                // `psize`, `pptSrc`, and `pblend` must be NULL and `dwFlags` must be 0.
+                // SAFETY: `self.hwnd` is our owned `WS_EX_LAYERED` window on this thread.
+                unsafe {
+                    UpdateLayeredWindow(
+                        self.hwnd,
+                        HDC::default(),
+                        Some(&dst),
+                        None,
+                        HDC::default(),
+                        None,
+                        COLORREF(0),
+                        None,
+                        UPDATE_LAYERED_WINDOW_FLAGS(0),
+                    )
+                }
+            } else {
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: alpha,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let sz = SIZE {
+                    cx: w as i32,
+                    cy: h as i32,
+                };
+                let src = POINT { x: 0, y: 0 };
+                // SAFETY: `self.hwnd` is our owned `WS_EX_LAYERED` window and `surface.hdc()`
+                // selects our backing 32-bit BGRA DIB of at least `w x h` pixels.
+                unsafe {
+                    UpdateLayeredWindow(
+                        self.hwnd,
+                        HDC::default(),
+                        Some(&dst),
+                        Some(&sz),
+                        surface.hdc(),
+                        Some(&src),
+                        COLORREF(0),
+                        Some(&blend),
+                        ULW_ALPHA,
+                    )
+                }
+            }
         };
 
-        // Re-assert Z-order immediately beneath the dragged window only when newly
-        // shown or when the dragged HWND changed (avoiding redundant SetWindowPos
-        // calls on every vblank frame).
-        let swp_ok = if !self.window_shown || self.z_order_dirty {
+        if ulw_res.is_ok() {
+            self.last_presented = Some((frame.rect, alpha));
+        }
+
+        // Re-assert Z-order immediately beneath the dragged window only after a
+        // successful presentation when newly shown or when the dragged HWND changed.
+        let swp_ok = if ulw_res.is_ok() && (!self.window_shown || self.z_order_dirty) {
             let ok = self.position_below_dragged();
             self.z_order_dirty = false;
             ok
         } else {
-            true
+            ulw_res.is_ok()
         };
 
         if self.tracer.is_enabled() && (!was_shown || ulw_res.is_err() || !swp_ok) {
+            // SAFETY: `IsWindowVisible` is a read-only query on our owned HWND.
             let visible_now = unsafe { IsWindowVisible(self.hwnd).as_bool() };
-            self.tracer.trace(
-                "mouse-preview-present",
+            self.tracer.trace_with("mouse-preview-present", || {
                 json!({
                     "hwnd": self.hwnd.0 as isize,
                     "dragged": self.dragged_hwnd.0 as isize,
@@ -950,8 +900,8 @@ impl OverlayRuntime {
                     "ulw_err": ulw_res.err().map(|e| e.to_string()),
                     "swp_ok": swp_ok,
                     "visible": visible_now,
-                }),
-            );
+                })
+            });
         }
 
         self.animating = self.animator.is_visible() && !frame.settled;
@@ -959,6 +909,7 @@ impl OverlayRuntime {
 
     fn position_below_dragged(&mut self) -> bool {
         if !self.window_shown {
+            // SAFETY: Showing our owned `WS_EX_NOACTIVATE` overlay without activating.
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
@@ -966,6 +917,7 @@ impl OverlayRuntime {
 
         let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
         let ok = if is_valid_window(self.dragged_hwnd) {
+            // SAFETY: Places our owned preview window directly beneath `self.dragged_hwnd`.
             unsafe { SetWindowPos(self.hwnd, self.dragged_hwnd, 0, 0, 0, 0, z_flags) }.is_ok()
         } else {
             false
@@ -974,9 +926,7 @@ impl OverlayRuntime {
         let positioned = if ok {
             true
         } else {
-            // Fallback (e.g. dragged window is elevated/UWP in another Z-band):
-            // bring overlay to the top of normal windows WITHOUT SWP_NOZORDER
-            // and WITHOUT activating so it is never buried behind background windows.
+            // SAFETY: Fallback Z-order placement to `HWND_TOP` without activating.
             unsafe { SetWindowPos(self.hwnd, HWND_TOP, 0, 0, 0, 0, z_flags) }.is_ok()
         };
 
@@ -988,23 +938,26 @@ impl OverlayRuntime {
 fn run_preview_thread(
     style: PreviewStyle,
     tracer: Arc<Tracer>,
-    rx: mpsc::Receiver<PreviewCommand>,
-    ready_tx: mpsc::Sender<Result<(u32, isize), String>>,
+    rx: &mpsc::Receiver<PreviewCommand>,
+    ready_tx: &mpsc::Sender<Result<(u32, isize), String>>,
 ) {
+    // SAFETY: `GetCurrentThreadId` has no preconditions.
     let tid = unsafe { GetCurrentThreadId() };
 
     // Force creation of this thread's Win32 message queue before reporting ready.
     let mut dummy = MSG::default();
+    // SAFETY: `PeekMessageW(..., PM_NOREMOVE)` creates the thread message queue.
     unsafe {
         let _ = PeekMessageW(&mut dummy, HWND::default(), 0, 0, PM_NOREMOVE);
     }
 
+    // SAFETY: `GetModuleHandleW(null)` retrieves the current process module handle.
     let hmodule = unsafe { GetModuleHandleW(PCWSTR(null())) }.unwrap_or_default();
     let hinstance = HINSTANCE(hmodule.0);
 
     // Unique per-thread class name avoids collisions if multiple instances exist in tests.
     let class_name_str = format!("WwsSnapPreviewOverlay_{tid}");
-    let class_name = encode_wide(&class_name_str);
+    let class_name = to_wide_null(&class_name_str);
 
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -1015,13 +968,17 @@ fn run_preview_thread(
         ..Default::default()
     };
 
+    // SAFETY: `wc.cbSize` is initialized and `class_name` is NUL-terminated UTF-16.
     let atom = unsafe { RegisterClassExW(&wc) };
     if atom == 0 {
-        let _ = ready_tx.send(Err("RegisterClassExW failed for preview overlay".to_string()));
+        let _ = ready_tx.send(Err(
+            "RegisterClassExW failed for preview overlay".to_string()
+        ));
         return;
     }
 
     let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    // SAFETY: Creates our thread-owned preview overlay popup window; destroyed on exit.
     let hwnd = match unsafe {
         CreateWindowExW(
             ex_style,
@@ -1040,11 +997,13 @@ fn run_preview_thread(
     } {
         Ok(h) if !h.0.is_null() => h,
         Ok(_) => {
+            // SAFETY: Unregisters the class registered above on initialization failure.
             let _ = unsafe { UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance) };
             let _ = ready_tx.send(Err("CreateWindowExW returned null HWND".to_string()));
             return;
         }
         Err(e) => {
+            // SAFETY: Unregisters the class registered above on initialization failure.
             let _ = unsafe { UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance) };
             let _ = ready_tx.send(Err(format!("CreateWindowExW failed: {e}")));
             return;
@@ -1060,6 +1019,7 @@ fn run_preview_thread(
         if runtime.is_animating() {
             // Drain all pending commands/messages before waiting on the next vblank
             // so zone switches and hide commands take effect with zero lag.
+            // SAFETY: Non-blocking thread message pump with valid stack `MSG`.
             while unsafe { PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() } {
                 if msg.message == WM_QUIT {
                     keep_running = false;
@@ -1077,6 +1037,7 @@ fn run_preview_thread(
                     }
                     continue;
                 }
+                // SAFETY: `msg` was populated by `PeekMessageW` on this thread.
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -1104,6 +1065,7 @@ fn run_preview_thread(
             }
         } else {
             // Idle / settled: block cleanly with 0% CPU until the next command.
+            // SAFETY: Standard blocking Win32 thread message loop with valid stack `MSG`.
             let ret = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
             if ret.0 <= 0 {
                 break;
@@ -1117,6 +1079,7 @@ fn run_preview_thread(
                 }
                 continue;
             }
+            // SAFETY: `msg` was populated by `GetMessageW` on this thread.
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -1126,6 +1089,7 @@ fn run_preview_thread(
 
     runtime.hide_window();
     drop(runtime);
+    // SAFETY: Destroys our owned window and unregisters its thread-unique class on exit.
     unsafe {
         let _ = DestroyWindow(hwnd);
         let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
@@ -1187,7 +1151,10 @@ mod tests {
             let r = (px >> 16) & 0xFF;
             let g = (px >> 8) & 0xFF;
             let b = px & 0xFF;
-            assert!(r <= a && g <= a && b <= a, "invalid premul pixel {px:#010x}");
+            assert!(
+                r <= a && g <= a && b <= a,
+                "invalid premul pixel {px:#010x}"
+            );
         }
     }
 
@@ -1274,6 +1241,7 @@ mod tests {
         let hwnd = overlay.hwnd();
         assert!(!hwnd.0.is_null());
 
+        // SAFETY: `hwnd` is the live preview window owned by `overlay`.
         let ex = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
         assert_ne!(ex & WS_EX_LAYERED.0, 0);
         assert_ne!(ex & WS_EX_TRANSPARENT.0, 0);
@@ -1284,8 +1252,10 @@ mod tests {
         overlay.show_zone(target, HWND::default(), 96);
         std::thread::sleep(Duration::from_millis(220));
 
+        // SAFETY: `IsWindowVisible` safely inspects the live preview window.
         assert!(unsafe { IsWindowVisible(hwnd).as_bool() });
         let mut r = RECT::default();
+        // SAFETY: `r` is a valid writable `RECT` and `hwnd` is live.
         unsafe { GetWindowRect(hwnd, &mut r) }.expect("GetWindowRect");
         let expected = inset_rect(target, style.inset_px, 24);
         assert_eq!(r.left, expected.x);
@@ -1295,6 +1265,7 @@ mod tests {
 
         overlay.hide_immediate();
         std::thread::sleep(Duration::from_millis(30));
+        // SAFETY: `IsWindowVisible` safely inspects the live preview window.
         assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
     }
 }

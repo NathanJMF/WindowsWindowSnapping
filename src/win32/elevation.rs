@@ -17,16 +17,23 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
+use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
 use windows::Win32::Security::{
-    GetAce, GetAclInformation, GetTokenInformation, AclSizeInformation, TokenElevation,
+    AclSizeInformation, GetAce, GetAclInformation, GetTokenInformation, TokenElevation,
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_ELEVATION, TOKEN_QUERY,
 };
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::UI::Shell::{
+    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+};
+
+use crate::win32::{to_wide_null, OwnedHandle};
 
 /// Scheduled Task name managed by `wws install` / `wws uninstall`.
 pub const LOGON_TASK_NAME: &str = "WindowsWindowSnapping";
@@ -37,8 +44,23 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Win32 `FILE_ATTRIBUTE_REPARSE_POINT` attribute bit (symlinks, junctions, mount points).
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
-/// Win32 `ACCESS_ALLOWED_ACE_TYPE` constant.
+/// Win32 standard ACE types.
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+const SYSTEM_AUDIT_ACE_TYPE: u8 = 2;
+const SYSTEM_ALARM_ACE_TYPE: u8 = 3;
+const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 6;
+const SYSTEM_AUDIT_OBJECT_ACE_TYPE: u8 = 7;
+const SYSTEM_ALARM_OBJECT_ACE_TYPE: u8 = 8;
+const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 10;
+const ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE: u8 = 12;
+const SYSTEM_AUDIT_CALLBACK_ACE_TYPE: u8 = 13;
+const SYSTEM_ALARM_CALLBACK_ACE_TYPE: u8 = 14;
+const SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE: u8 = 15;
+const SYSTEM_ALARM_CALLBACK_OBJECT_ACE_TYPE: u8 = 16;
+const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 17;
+const SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE: u8 = 18;
+const SYSTEM_SCOPED_POLICY_ID_ACE_TYPE: u8 = 19;
 
 /// Win32 `INHERIT_ONLY_ACE` flag (applies only to newly created children, not the object itself).
 const INHERIT_ONLY_ACE: u8 = 0x08;
@@ -61,8 +83,8 @@ const WRITE_OR_MODIFY_ACCESS_MASK: u32 = 0x0002
 
 /// Trusted system/administrator SIDs permitted to own or write elevated install directories/binaries.
 const TRUSTED_ADMIN_SIDS: &[&str] = &[
-    "S-1-5-18",     // NT AUTHORITY\SYSTEM
-    "S-1-5-32-544", // BUILTIN\Administrators
+    "S-1-5-18",                                                       // NT AUTHORITY\SYSTEM
+    "S-1-5-32-544",                                                   // BUILTIN\Administrators
     "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", // NT SERVICE\TrustedInstaller
 ];
 
@@ -71,6 +93,7 @@ struct OwnedLocalMem(HLOCAL);
 impl Drop for OwnedLocalMem {
     fn drop(&mut self) {
         if !self.0 .0.is_null() {
+            // SAFETY: `self.0` was allocated by a Win32 API that requires `LocalFree`.
             unsafe {
                 let _ = LocalFree(self.0);
             }
@@ -78,13 +101,15 @@ impl Drop for OwnedLocalMem {
     }
 }
 
-struct OwnedHandle(HANDLE);
+struct OwnedCoTaskMem(*const c_void);
 
-impl Drop for OwnedHandle {
+impl Drop for OwnedCoTaskMem {
     fn drop(&mut self) {
-        if !self.0.is_invalid() && !self.0 .0.is_null() {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by `SHGetKnownFolderPath` and must be
+            // released via `CoTaskMemFree`.
             unsafe {
-                let _ = CloseHandle(self.0);
+                CoTaskMemFree(Some(self.0));
             }
         }
     }
@@ -98,12 +123,58 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Resolves `%SystemRoot%\System32\<exe_name>` via `GetSystemDirectoryW` so
+/// elevated callers never rely on `CreateProcessW`'s CWD search order.
+fn system32_exe(exe_name: &str) -> Result<PathBuf, String> {
+    let mut buf = vec![0u16; 260];
+    // SAFETY: `buf` is a writable UTF-16 buffer of length `buf.len()`.
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if len == 0 {
+        return Err(format!(
+            "GetSystemDirectoryW failed while locating {exe_name}"
+        ));
+    }
+    if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        // SAFETY: `buf` has been resized to fit the full system directory path plus NUL.
+        let len2 = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+        if len2 == 0 || len2 >= buf.len() {
+            return Err(format!("GetSystemDirectoryW retry failed for {exe_name}"));
+        }
+        buf.truncate(len2);
+    } else {
+        buf.truncate(len);
+    }
+    let dir = PathBuf::from(String::from_utf16_lossy(&buf));
+    Ok(dir.join(exe_name))
+}
+
+fn known_folder_path(folder_id: &windows::core::GUID) -> Option<PathBuf> {
+    // SAFETY: `SHGetKnownFolderPath` allocates a NUL-terminated UTF-16 string
+    // using COM task memory, freed immediately by `OwnedCoTaskMem`.
+    let raw: PWSTR = unsafe { SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None) }.ok()?;
+    let _guard = OwnedCoTaskMem(raw.0.cast::<c_void>());
+    // SAFETY: `raw` is a valid NUL-terminated UTF-16 string allocated by `SHGetKnownFolderPath`.
+    let s = unsafe { raw.to_string() }.ok()?;
+    if s.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(s);
+    Some(
+        fs::canonicalize(&path)
+            .map(|c| strip_verbatim_prefix(&c))
+            .unwrap_or(path),
+    )
+}
+
 /// Returns `true` if the current process is running with an elevated
 /// (Administrator) security token. Cached for the lifetime of the process.
 pub fn is_elevated() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
         let mut token_raw = HANDLE::default();
+        // SAFETY: `GetCurrentProcess()` returns the valid pseudo-handle and
+        // `token_raw` is valid stack storage receiving an owned token handle.
         let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) };
         if ok.is_err() {
             return false;
@@ -112,6 +183,8 @@ pub fn is_elevated() -> bool {
 
         let mut elevation = TOKEN_ELEVATION::default();
         let mut returned_len: u32 = 0;
+        // SAFETY: `token.0` is an open queryable token handle and `elevation` is
+        // sized to `size_of::<TOKEN_ELEVATION>()`.
         let res = unsafe {
             GetTokenInformation(
                 token.0,
@@ -128,7 +201,10 @@ pub fn is_elevated() -> bool {
 /// Returns `true` if the `WindowsWindowSnapping` logon task is currently
 /// registered in Task Scheduler.
 pub fn is_logon_task_installed() -> bool {
-    Command::new("schtasks.exe")
+    let Ok(schtasks) = system32_exe("schtasks.exe") else {
+        return false;
+    };
+    Command::new(schtasks)
         .args(["/Query", "/TN", LOGON_TASK_NAME])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -154,7 +230,11 @@ fn xml_escape(input: &str) -> String {
 /// Builds a Task Scheduler 1.2 XML definition for running `exe_path run` at
 /// interactive user logon with battery and unlimited-runtime settings suited
 /// for a desktop background utility.
-pub(crate) fn build_logon_task_xml(exe_path: &Path, elevated: bool, user_id: Option<&str>) -> String {
+pub(crate) fn build_logon_task_xml(
+    exe_path: &Path,
+    elevated: bool,
+    user_id: Option<&str>,
+) -> String {
     let run_level = if elevated {
         "HighestAvailable"
     } else {
@@ -238,22 +318,23 @@ fn encode_utf16le_with_bom(s: &str) -> Vec<u8> {
 }
 
 fn program_files_roots() -> Vec<PathBuf> {
-    ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .map(|root| {
-            fs::canonicalize(&root)
-                .map(|c| strip_verbatim_prefix(&c))
-                .unwrap_or(root)
-        })
-        .collect()
+    let mut roots: Vec<PathBuf> = Vec::with_capacity(2);
+    for folder_id in [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86] {
+        if let Some(root) = known_folder_path(folder_id) {
+            if !roots
+                .iter()
+                .any(|existing| path_components_eq(existing, &root))
+            {
+                roots.push(root);
+            }
+        }
+    }
+    roots
 }
 
 /// Returns `true` if `path` is located inside an administrator-protected
-/// `Program Files` directory (`%ProgramFiles%`, `%ProgramFiles(x86)%`, or
-/// `%ProgramW6432%`).
+/// `Program Files` directory resolved via `SHGetKnownFolderPath`
+/// (`FOLDERID_ProgramFiles` / `FOLDERID_ProgramFilesX86`).
 pub fn is_admin_protected_install_path(path: &Path) -> bool {
     let roots = program_files_roots();
     is_path_under_any_root(path, &roots)
@@ -267,12 +348,8 @@ pub fn is_admin_protected_install_path(path: &Path) -> bool {
 /// trusted system/admin principals.
 pub fn is_admin_write_protected_path(path: &Path) -> Result<(), String> {
     let roots = program_files_roots();
-    let matched_root = find_matching_root(path, &roots).ok_or_else(|| {
-        format!(
-            "path '{}' is outside Program Files",
-            path.display()
-        )
-    })?;
+    let matched_root = find_matching_root(path, &roots)
+        .ok_or_else(|| format!("path '{}' is outside Program Files", path.display()))?;
     reject_reparse_points_in_ancestry(path)?;
 
     // Walk every path component from `path` up to and including `matched_root`.
@@ -297,12 +374,8 @@ fn reject_reparse_points_in_ancestry(path: &Path) -> Result<(), String> {
         if matches!(comp, Component::Prefix(_) | Component::RootDir) {
             continue;
         }
-        let meta = fs::symlink_metadata(&cur).map_err(|e| {
-            format!(
-                "failed to inspect metadata for '{}': {e}",
-                cur.display()
-            )
-        })?;
+        let meta = fs::symlink_metadata(&cur)
+            .map_err(|e| format!("failed to inspect metadata for '{}': {e}", cur.display()))?;
         if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             return Err(format!(
                 "path component '{}' is a reparse point (symlink/junction)",
@@ -318,11 +391,14 @@ fn sid_to_string(sid: PSID) -> Result<String, String> {
         return Err("null SID".to_string());
     }
     let mut wide_ptr = PWSTR::null();
+    // SAFETY: `sid` is non-null and points into a valid security descriptor/ACE;
+    // `ConvertSidToStringSidW` allocates `wide_ptr` via `LocalAlloc`, freed by `OwnedLocalMem`.
     unsafe { ConvertSidToStringSidW(sid, &mut wide_ptr) }
         .map_err(|e| format!("ConvertSidToStringSidW failed: {e}"))?;
     let _mem = OwnedLocalMem(HLOCAL(wide_ptr.0.cast::<c_void>()));
-    let s = unsafe { wide_ptr.to_string() }
-        .map_err(|e| format!("invalid UTF-16 SID string: {e}"))?;
+    // SAFETY: `wide_ptr` is a valid NUL-terminated UTF-16 string owned until `_mem` drops.
+    let s =
+        unsafe { wide_ptr.to_string() }.map_err(|e| format!("invalid UTF-16 SID string: {e}"))?;
     Ok(s)
 }
 
@@ -332,17 +408,36 @@ fn is_trusted_admin_sid(sid_str: &str) -> bool {
         .any(|trusted| trusted.eq_ignore_ascii_case(sid_str))
 }
 
+fn is_non_granting_ace_type(ace_type: u8) -> bool {
+    matches!(
+        ace_type,
+        ACCESS_DENIED_ACE_TYPE
+            | SYSTEM_AUDIT_ACE_TYPE
+            | SYSTEM_ALARM_ACE_TYPE
+            | ACCESS_DENIED_OBJECT_ACE_TYPE
+            | SYSTEM_AUDIT_OBJECT_ACE_TYPE
+            | SYSTEM_ALARM_OBJECT_ACE_TYPE
+            | ACCESS_DENIED_CALLBACK_ACE_TYPE
+            | ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE
+            | SYSTEM_AUDIT_CALLBACK_ACE_TYPE
+            | SYSTEM_ALARM_CALLBACK_ACE_TYPE
+            | SYSTEM_AUDIT_CALLBACK_OBJECT_ACE_TYPE
+            | SYSTEM_ALARM_CALLBACK_OBJECT_ACE_TYPE
+            | SYSTEM_MANDATORY_LABEL_ACE_TYPE
+            | SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE
+            | SYSTEM_SCOPED_POLICY_ID_ACE_TYPE
+    )
+}
+
 fn verify_dacl_and_owner_admin_only(path: &Path) -> Result<(), String> {
-    let wide: Vec<u16> = path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = to_wide_null(&path.to_string_lossy());
 
     let mut owner_sid = PSID::default();
     let mut dacl_ptr: *mut ACL = std::ptr::null_mut();
     let mut sd = PSECURITY_DESCRIPTOR::default();
 
+    // SAFETY: `wide` is NUL-terminated UTF-16 and all out pointers refer to valid stack
+    // locals; `sd` is freed by `_sd_guard`, and `owner_sid`/`dacl_ptr` borrow from `sd`.
     let status = unsafe {
         GetNamedSecurityInfoW(
             PCWSTR(wide.as_ptr()),
@@ -382,6 +477,7 @@ fn verify_dacl_and_owner_admin_only(path: &Path) -> Result<(), String> {
     }
 
     let mut size_info = ACL_SIZE_INFORMATION::default();
+    // SAFETY: `dacl_ptr` is a valid ACL inside `sd`, and `size_info` matches `AclSizeInformation`.
     unsafe {
         GetAclInformation(
             dacl_ptr,
@@ -394,21 +490,41 @@ fn verify_dacl_and_owner_admin_only(path: &Path) -> Result<(), String> {
 
     for idx in 0..size_info.AceCount {
         let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `idx < size_info.AceCount` and `dacl_ptr` remains valid while `_sd_guard` lives.
         if unsafe { GetAce(dacl_ptr, idx, &mut ace_ptr) }.is_err() || ace_ptr.is_null() {
             return Err(format!(
                 "failed to inspect ACE #{idx} on '{}'",
                 path.display()
             ));
         }
+        // SAFETY: Every ACE returned by `GetAce` starts with an `ACE_HEADER` within `sd`.
         let header = unsafe { &*(ace_ptr.cast::<ACE_HEADER>()) };
-        if header.AceType != ACCESS_ALLOWED_ACE_TYPE || (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
+        if (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
             continue;
         }
+        if is_non_granting_ace_type(header.AceType) {
+            continue;
+        }
+        if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
+            // Fail closed on object/callback/compound/unknown allow ACE types rather
+            // than silently skipping an unrecognized write grant.
+            return Err(format!(
+                "'{}' contains unsupported granting ACE type {} (fail-closed)",
+                path.display(),
+                header.AceType
+            ));
+        }
+        // SAFETY: `header.AceType == ACCESS_ALLOWED_ACE_TYPE` guarantees the ACE
+        // layout matches `ACCESS_ALLOWED_ACE` with its SID beginning at `SidStart`.
         let allow_ace = unsafe { &*(ace_ptr.cast::<ACCESS_ALLOWED_ACE>()) };
         if (allow_ace.Mask & WRITE_OR_MODIFY_ACCESS_MASK) == 0 {
             continue;
         }
-        let ace_sid = PSID((&allow_ace.SidStart as *const u32).cast::<c_void>().cast_mut());
+        let ace_sid = PSID(
+            (&allow_ace.SidStart as *const u32)
+                .cast::<c_void>()
+                .cast_mut(),
+        );
         let ace_sid_str = sid_to_string(ace_sid).map_err(|e| {
             format!(
                 "failed to decode write ACE SID on '{}': {e}",
@@ -517,18 +633,18 @@ pub fn install_logon_task(exe_path: &Path, elevated: bool) -> Result<(), String>
         std::process::id(),
         nonce
     ));
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .map_err(|e| format!("failed to create temporary task XML: {e}"))?;
-        file.write_all(&xml_bytes)
-            .map_err(|e| format!("failed to write temporary task XML: {e}"))?;
-    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .map_err(|e| format!("failed to create temporary task XML: {e}"))?;
     let _temp_guard = TempFileGuard(temp_path.clone());
+    file.write_all(&xml_bytes)
+        .map_err(|e| format!("failed to write temporary task XML: {e}"))?;
+    drop(file);
 
-    let output = Command::new("schtasks.exe")
+    let schtasks = system32_exe("schtasks.exe")?;
+    let output = Command::new(schtasks)
         .args([
             "/Create",
             "/TN",
@@ -557,7 +673,8 @@ pub fn uninstall_logon_task() -> Result<(), String> {
         return Ok(());
     }
 
-    let output = Command::new("schtasks.exe")
+    let schtasks = system32_exe("schtasks.exe")?;
+    let output = Command::new(schtasks)
         .args(["/Delete", "/TN", LOGON_TASK_NAME, "/F"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -598,7 +715,9 @@ mod tests {
         assert!(xml_elevated.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(xml_elevated.contains(r"<Command>C:\Program Files\A &amp; B\wws.exe</Command>"));
         assert!(xml_elevated.contains("<Arguments>run</Arguments>"));
-        assert!(xml_elevated.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(
+            xml_elevated.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>")
+        );
         assert!(xml_elevated.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
 
         let xml_standard = build_logon_task_xml(Path::new(r"C:\wws.exe"), false, None);
@@ -639,7 +758,10 @@ mod tests {
             Path::new(r"C:\Users\Alice\AppData\Local\WindowsWindowSnapping\wwsw.exe"),
             &roots
         ));
-        assert!(!is_path_under_any_root(Path::new(r"C:\Program Files"), &roots));
+        assert!(!is_path_under_any_root(
+            Path::new(r"C:\Program Files"),
+            &roots
+        ));
     }
 
     #[test]

@@ -57,11 +57,22 @@ pub fn learn_follow_up(samples: &mut Vec<f64>, delay: f64) -> f64 {
     sorted[idx]
 }
 
-/// Per-window/app rolling store of learned follow-up delays.
+/// Maximum number of distinct app/window keys retained in [`FollowUpStore`]
+/// so long-running daemon sessions have bounded memory usage.
+pub const MAX_FOLLOW_UP_ENTRIES: usize = 256;
+
+#[derive(Debug, Default, Clone)]
+struct FollowUpEntry {
+    samples: Vec<f64>,
+    learned: f64,
+    last_used: u64,
+}
+
+/// Bounded per-app rolling store of learned follow-up delays.
 #[derive(Debug, Default, Clone)]
 pub struct FollowUpStore {
-    samples: HashMap<String, Vec<f64>>,
-    learned: HashMap<String, f64>,
+    entries: HashMap<String, FollowUpEntry>,
+    seq: u64,
 }
 
 impl FollowUpStore {
@@ -72,26 +83,69 @@ impl FollowUpStore {
     /// Record a new observed follow-up delay (ms) for `key` and return the updated learned delay.
     pub fn record(&mut self, key: impl Into<String>, delay: f64) -> f64 {
         let key = key.into();
-        let entry = self.samples.entry(key.clone()).or_default();
-        let value = learn_follow_up(entry, delay);
-        self.learned.insert(key, value);
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_FOLLOW_UP_ENTRIES {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+
+        let entry = self.entries.entry(key).or_default();
+        let value = learn_follow_up(&mut entry.samples, delay);
+        entry.learned = value;
+        entry.last_used = seq;
         value
     }
 
     /// Return the learned follow-up delay (ms) for `key`, or `0.0` if unknown.
     pub fn learned(&self, key: &str) -> f64 {
-        self.learned.get(key).copied().unwrap_or(0.0)
+        self.entries.get(key).map_or(0.0, |e| e.learned)
+    }
+
+    /// Number of tracked keys currently stored.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no keys are stored.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     /// Remove stored state for `key`.
     pub fn remove(&mut self, key: &str) {
-        self.samples.remove(key);
-        self.learned.remove(key);
+        self.entries.remove(key);
     }
 
     /// Clear all stored samples.
     pub fn clear(&mut self) {
-        self.samples.clear();
-        self.learned.clear();
+        self.entries.clear();
+        self.seq = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_bounds_entries_by_evicting_least_recently_used() {
+        let mut store = FollowUpStore::new();
+        for i in 0..(MAX_FOLLOW_UP_ENTRIES + 16) {
+            store.record(format!("app-{i}"), 12.0);
+        }
+        assert_eq!(store.len(), MAX_FOLLOW_UP_ENTRIES);
+        assert_eq!(store.learned("app-0"), 0.0);
+        assert_eq!(
+            store.learned(&format!("app-{}", MAX_FOLLOW_UP_ENTRIES + 15)),
+            12.0
+        );
     }
 }

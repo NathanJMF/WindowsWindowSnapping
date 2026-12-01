@@ -20,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::core::geometry::Rect;
 use crate::core::monitor::MonitorRect;
+use crate::win32::catch_ffi_unwind;
 
 /// Standard Windows 100% scaling DPI.
 pub const DEFAULT_DPI: u32 = 96;
@@ -30,8 +31,8 @@ pub fn rect_from_win32(r: RECT) -> Rect {
     Rect {
         x: r.left,
         y: r.top,
-        width: (r.right - r.left).max(0),
-        height: (r.bottom - r.top).max(0),
+        width: r.right.saturating_sub(r.left).max(0),
+        height: r.bottom.saturating_sub(r.top).max(0),
     }
 }
 
@@ -41,8 +42,8 @@ pub fn rect_to_win32(r: Rect) -> RECT {
     RECT {
         left: r.x,
         top: r.y,
-        right: r.x + r.width,
-        bottom: r.y + r.height,
+        right: r.x.saturating_add(r.width),
+        bottom: r.y.saturating_add(r.height),
     }
 }
 
@@ -52,6 +53,7 @@ pub fn rect_to_win32(r: Rect) -> RECT {
 /// or querying display metrics. If awareness was already set (e.g. via
 /// manifest or an earlier call), returns `Ok(())`.
 pub fn enable_per_monitor_dpi_v2() -> Result<(), String> {
+    // SAFETY: Process-wide DPI awareness configuration using documented Win32 constants.
     unsafe {
         match SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) {
             Ok(()) => Ok(()),
@@ -80,6 +82,7 @@ pub fn dpi_for_monitor(hmonitor: HMONITOR) -> u32 {
     }
     let mut dpi_x: u32 = 0;
     let mut dpi_y: u32 = 0;
+    // SAFETY: `hmonitor` is non-null and out-pointers refer to valid stack locals.
     let ok = unsafe { GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
     if ok.is_ok() && dpi_x > 0 {
         dpi_x
@@ -93,10 +96,12 @@ pub fn dpi_for_window(hwnd: HWND) -> u32 {
     if hwnd.0.is_null() {
         return DEFAULT_DPI;
     }
+    // SAFETY: `GetDpiForWindow` safely returns 0 if `hwnd` is invalid or stale.
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi > 0 {
         return dpi;
     }
+    // SAFETY: `MonitorFromWindow` safely handles any `HWND` with `MONITOR_DEFAULTTONEAREST`.
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     dpi_for_monitor(hmon)
 }
@@ -110,6 +115,7 @@ pub fn monitor_info_from_handle(hmonitor: HMONITOR) -> Option<MonitorRect> {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
+    // SAFETY: `info.cbSize` is set to `size_of::<MONITORINFO>()` and `info` is valid stack storage.
     let ok = unsafe { GetMonitorInfoW(hmonitor, &mut info) };
     if !ok.as_bool() {
         return None;
@@ -131,18 +137,25 @@ pub fn enumerate_monitors() -> Vec<MonitorRect> {
         _clip: *mut RECT,
         lparam: LPARAM,
     ) -> BOOL {
-        if lparam.0 == 0 {
-            return BOOL(0);
-        }
-        let monitors = &mut *(lparam.0 as *mut Vec<MonitorRect>);
-        if let Some(m) = monitor_info_from_handle(hmonitor) {
-            monitors.push(m);
-        }
-        BOOL(1)
+        catch_ffi_unwind(BOOL(0), || {
+            if lparam.0 == 0 {
+                return BOOL(0);
+            }
+            // SAFETY: `lparam` is the `&mut Vec<MonitorRect>` passed synchronously
+            // by `enumerate_monitors` on this thread and remains uniquely borrowed
+            // for the duration of `EnumDisplayMonitors`.
+            let monitors = unsafe { &mut *(lparam.0 as *mut Vec<MonitorRect>) };
+            if let Some(m) = monitor_info_from_handle(hmonitor) {
+                monitors.push(m);
+            }
+            BOOL(1)
+        })
     }
 
     let mut monitors: Vec<MonitorRect> = Vec::new();
     let ptr = &mut monitors as *mut Vec<MonitorRect>;
+    // SAFETY: `EnumDisplayMonitors` invokes `enum_proc` synchronously on this thread
+    // before returning, so `ptr` remains valid and uniquely accessible throughout.
     unsafe {
         let _ = EnumDisplayMonitors(HDC::default(), None, Some(enum_proc), LPARAM(ptr as isize));
     }
@@ -154,18 +167,21 @@ pub fn monitor_for_window(hwnd: HWND) -> Option<MonitorRect> {
     if hwnd.0.is_null() {
         return None;
     }
+    // SAFETY: `MonitorFromWindow` accepts any HWND and returns the nearest valid `HMONITOR`.
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     monitor_info_from_handle(hmon)
 }
 
 /// Returns the `MonitorRect` nearest to virtual-screen point `(x, y)`.
 pub fn monitor_for_point(x: i32, y: i32) -> Option<MonitorRect> {
+    // SAFETY: `MonitorFromPoint` is a pure query with no pointer or handle preconditions.
     let hmon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
     monitor_info_from_handle(hmon)
 }
 
 /// Returns the primary monitor's `MonitorRect`.
 pub fn primary_monitor() -> Option<MonitorRect> {
+    // SAFETY: `MonitorFromPoint` with `MONITOR_DEFAULTTOPRIMARY` always resolves safely.
     let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
     monitor_info_from_handle(hmon)
 }
@@ -175,6 +191,7 @@ pub fn monitor_index_for_window(hwnd: HWND, monitors: &[MonitorRect]) -> Option<
     if hwnd.0.is_null() || monitors.is_empty() {
         return None;
     }
+    // SAFETY: `MonitorFromWindow` accepts any HWND safely.
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     let id = hmon.0 as isize;
     monitors.iter().position(|m| m.id == id)
@@ -185,6 +202,7 @@ pub fn monitor_index_for_point(x: i32, y: i32, monitors: &[MonitorRect]) -> Opti
     if monitors.is_empty() {
         return None;
     }
+    // SAFETY: `MonitorFromPoint` is a pure query with no pointer or handle preconditions.
     let hmon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
     let id = hmon.0 as isize;
     monitors.iter().position(|m| m.id == id)
@@ -192,6 +210,7 @@ pub fn monitor_index_for_point(x: i32, y: i32, monitors: &[MonitorRect]) -> Opti
 
 /// Returns the bounding rectangle of the entire virtual desktop across all monitors.
 pub fn virtual_screen_rect() -> Rect {
+    // SAFETY: `GetSystemMetrics` is a pure read-only Win32 query.
     unsafe {
         Rect {
             x: GetSystemMetrics(SM_XVIRTUALSCREEN),
